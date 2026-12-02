@@ -8,18 +8,56 @@ const router = express.Router();
 let manager = null;
 const requests = new Map();
 
-function configurePairingServer(sessionManager) {
-  manager = sessionManager;
+const TERMINAL_RETENTION = 30 * 60 * 1000;
 
-  router.use(express.json());
+function cleanupRequests() {
+  const now = Date.now();
+
+  for (const [id, request] of requests.entries()) {
+    if (
+      ["connected", "failed"].includes(request.status) &&
+      request.finishedAt &&
+      now - request.finishedAt > TERMINAL_RETENTION
+    ) {
+      requests.delete(id);
+    }
+  }
+}
+
+function saveRequest(id, data) {
+  const previous = requests.get(id) || {};
+
+  const updated = {
+    ...previous,
+    ...data
+  };
+
+  if (
+    ["connected", "failed"].includes(updated.status) &&
+    !updated.finishedAt
+  ) {
+    updated.finishedAt = Date.now();
+  }
+
+  requests.set(id, updated);
+  return updated;
+}
+
+function configurePairingServer(sessionManager) {
+  if (!sessionManager) {
+    throw new Error("Session manager is required.");
+  }
+
+  manager = sessionManager;
 
   router.get("/", (req, res) => {
     res.type("html").send(`<!DOCTYPE html>
 <html lang="en">
 <head>
 <meta charset="UTF-8">
-<meta name="viewport" content="width=device-width, initial-scale=1.0">
-<title>SCANTY XMD | Connect WhatsApp</title>
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="theme-color" content="#050b12">
+<title>SCANTY XMD | WhatsApp Connection</title>
 
 <style>
 * {
@@ -101,9 +139,7 @@ h1 {
   border: 1px solid #087d91;
   border-radius: 16px;
   background: linear-gradient(145deg, #101e29ee, #09131dee);
-  box-shadow:
-    0 0 28px #00cfff18,
-    inset 0 0 20px #00cfff08;
+  box-shadow: 0 0 28px #00cfff18, inset 0 0 20px #00cfff08;
   position: relative;
 }
 
@@ -258,6 +294,7 @@ input:focus {
   color: #00eaff;
   font-size: 12px;
   text-align: center;
+  overflow-wrap: anywhere;
 }
 
 .dot {
@@ -289,73 +326,73 @@ input:focus {
   margin-top: 13px;
   line-height: 1.6;
 }
-
 </style>
 </head>
 
 <body>
 <div class="container">
 
-  <header class="header">
-    <div class="logo">SX</div>
-    <h1>SCANTY XMD</h1>
-    <p class="subtitle">WHATSAPP CONNECTION PORTAL</p>
-  </header>
+<header class="header">
+  <div class="logo">SX</div>
+  <h1>SCANTY XMD</h1>
+  <p class="subtitle">WHATSAPP CONNECTION PORTAL</p>
+</header>
 
-  <main class="panel">
-    <div class="section-title">〔 CONNECT YOUR WHATSAPP 〕</div>
+<main class="panel">
+  <div class="section-title">〔 CONNECT YOUR WHATSAPP 〕</div>
 
-    <div class="tabs">
-      <button class="tab active" id="codeTab" onclick="setMode('code')">
-        PAIR CODE
-      </button>
-      <button class="tab" id="qrTab" onclick="setMode('qr')">
-        QR CODE
+  <div class="tabs">
+    <button class="tab active" id="codeTab" type="button"
+      onclick="setMode('code')">PAIR CODE</button>
+
+    <button class="tab" id="qrTab" type="button"
+      onclick="setMode('qr')">QR CODE</button>
+  </div>
+
+  <div id="phoneSection">
+    <label for="phone">WHATSAPP PHONE NUMBER</label>
+    <input id="phone" type="tel"
+      placeholder="233XXXXXXXXX" autocomplete="tel">
+  </div>
+
+  <button class="generate" id="generate" type="button"
+    onclick="generateConnection()">
+    GENERATE PAIRING CODE
+  </button>
+
+  <div class="result" id="result">
+    <div class="result-title" id="resultTitle">YOUR PAIRING CODE</div>
+
+    <div id="codeArea">
+      <div class="code" id="pairCode">--------</div>
+      <button class="copy" type="button" onclick="copyCode()">
+        COPY CODE
       </button>
     </div>
 
-    <div id="phoneSection">
-      <label for="phone">WHATSAPP PHONE NUMBER</label>
-      <input
-        id="phone"
-        type="tel"
-        placeholder="233XXXXXXXXX"
-        autocomplete="tel"
-      >
-      <button class="generate" id="generate" onclick="generateConnection()">
-        GENERATE PAIRING CODE
+    <div id="qrArea" class="hidden">
+      <img id="qrImage" class="qr-image" alt="WhatsApp QR code">
+      <br>
+      <button class="copy" type="button" onclick="copyQR()">
+        COPY QR IMAGE
       </button>
     </div>
 
-    <div class="result" id="result">
-      <div class="result-title" id="resultTitle">YOUR PAIRING CODE</div>
-
-      <div id="codeArea">
-        <div class="code" id="pairCode">--------</div>
-        <button class="copy" onclick="copyCode()">COPY CODE</button>
-      </div>
-
-      <div id="qrArea" class="hidden">
-        <img id="qrImage" class="qr-image" alt="WhatsApp QR code">
-        <br>
-        <button class="copy" onclick="copyQR()">COPY QR IMAGE</button>
-      </div>
-
-      <div class="status" id="status">
-        <span class="dot"></span>
-        Waiting for connection...
-      </div>
+    <div class="status" id="status">
+      <span class="dot"></span>
+      Waiting for connection...
     </div>
+  </div>
 
-    <p class="notice">
-      Keep this page open while connecting your WhatsApp account.
-      Never share your pairing code or QR code with anyone.
-    </p>
-  </main>
+  <p class="notice">
+    Keep this page open while connecting your WhatsApp account.
+    Never share your pairing code or QR code with anyone.
+  </p>
+</main>
 
-  <footer class="footer">
-    SCANTY XMD • SECURE WHATSAPP LINKING
-  </footer>
+<footer class="footer">
+  SCANTY XMD • SECURE WHATSAPP LINKING
+</footer>
 
 </div>
 
@@ -363,9 +400,18 @@ input:focus {
 let mode = "code";
 let requestId = null;
 let polling = null;
+let generating = false;
 
 function setMode(selected) {
+  if (generating) return;
+
   mode = selected;
+  requestId = null;
+
+  if (polling) {
+    clearInterval(polling);
+    polling = null;
+  }
 
   document.getElementById("codeTab").classList.toggle(
     "active", mode === "code"
@@ -380,19 +426,22 @@ function setMode(selected) {
   );
 
   document.getElementById("generate").textContent =
-    mode === "code" ? "GENERATE PAIRING CODE" : "GENERATE QR CODE";
+    mode === "code"
+      ? "GENERATE PAIRING CODE"
+      : "GENERATE QR CODE";
 
   document.getElementById("result").style.display = "none";
-
-  if (polling) clearInterval(polling);
+  document.getElementById("qrImage").removeAttribute("src");
 }
 
 function setStatus(message) {
-  document.getElementById("status").innerHTML =
-    '<span class="dot"></span>' + message;
+  const status = document.getElementById("status");
+  status.textContent = message;
 }
 
 async function generateConnection() {
+  if (generating) return;
+
   const phone = document.getElementById("phone").value.trim();
 
   if (mode === "code" && !/^\\d{8,15}$/.test(phone)) {
@@ -400,14 +449,22 @@ async function generateConnection() {
     return;
   }
 
+  generating = true;
+
   const button = document.getElementById("generate");
   button.disabled = true;
   button.textContent = "CONNECTING...";
 
+  if (polling) clearInterval(polling);
+
+  requestId = null;
+
   document.getElementById("result").style.display = "block";
+
   document.getElementById("codeArea").classList.toggle(
     "hidden", mode !== "code"
   );
+
   document.getElementById("qrArea").classList.toggle(
     "hidden", mode !== "qr"
   );
@@ -416,9 +473,9 @@ async function generateConnection() {
     mode === "code" ? "YOUR PAIRING CODE" : "SCAN WITH WHATSAPP";
 
   document.getElementById("pairCode").textContent = "--------";
-  setStatus("Preparing WhatsApp connection...");
+  document.getElementById("qrImage").removeAttribute("src");
 
-  if (polling) clearInterval(polling);
+  setStatus("Preparing WhatsApp connection...");
 
   try {
     const response = await fetch("/api/pair", {
@@ -436,30 +493,42 @@ async function generateConnection() {
       throw new Error(data.error || "Unable to start connection.");
     }
 
-    requestId = data.requestId;
-
-    if (!requestId) {
+    if (!data.requestId) {
       throw new Error("Connection request was not created.");
     }
 
+    requestId = data.requestId;
+    generating = false;
+
     await checkStatus();
 
-    polling = setInterval(checkStatus, 2000);
+    if (requestId) {
+      polling = setInterval(checkStatus, 2000);
+    }
 
   } catch (error) {
+    generating = false;
     setStatus(error.message);
-    button.disabled = false;
-    button.textContent =
-      mode === "code" ? "GENERATE PAIRING CODE" : "GENERATE QR CODE";
+    resetButton();
   }
+}
+
+function resetButton() {
+  const button = document.getElementById("generate");
+  button.disabled = false;
+  button.textContent = mode === "code"
+    ? "GENERATE PAIRING CODE"
+    : "GENERATE QR CODE";
 }
 
 async function checkStatus() {
   if (!requestId) return;
 
+  const currentRequest = requestId;
+
   try {
     const response = await fetch(
-      "/api/pair/status/" + encodeURIComponent(requestId)
+      "/api/pair/status/" + encodeURIComponent(currentRequest)
     );
 
     const data = await response.json();
@@ -468,12 +537,18 @@ async function checkStatus() {
       throw new Error(data.error || "Unable to check connection.");
     }
 
+    if (currentRequest !== requestId) return;
+
     if (data.code) {
       document.getElementById("pairCode").textContent = data.code;
     }
 
     if (data.qr) {
-      document.getElementById("qrImage").src = data.qr;
+      const qrImage = document.getElementById("qrImage");
+
+      if (qrImage.src !== data.qr) {
+        qrImage.src = data.qr;
+      }
     }
 
     if (data.status === "connected") {
@@ -498,11 +573,7 @@ async function checkStatus() {
 function stopPolling() {
   if (polling) clearInterval(polling);
   polling = null;
-
-  const button = document.getElementById("generate");
-  button.disabled = false;
-  button.textContent =
-    mode === "code" ? "GENERATE PAIRING CODE" : "GENERATE QR CODE";
+  resetButton();
 }
 
 async function copyCode() {
@@ -514,7 +585,7 @@ async function copyCode() {
     await navigator.clipboard.writeText(code);
     setStatus("Pairing code copied!");
   } catch {
-    setStatus("Unable to copy. Please select the code manually.");
+    setStatus("Unable to copy. Select the code manually.");
   }
 }
 
@@ -526,6 +597,10 @@ async function copyQR() {
   try {
     const response = await fetch(image.src);
     const blob = await response.blob();
+
+    if (!navigator.clipboard || !window.ClipboardItem) {
+      throw new Error("Clipboard image support unavailable.");
+    }
 
     await navigator.clipboard.write([
       new ClipboardItem({ [blob.type]: blob })
@@ -543,44 +618,57 @@ async function copyQR() {
 
   router.post("/api/pair", async (req, res) => {
     try {
-      const mode = req.body.mode;
-      const phoneNumber = String(req.body.phoneNumber || "")
-        .replace(/\D/g, "");
+      cleanupRequests();
+
+      const mode = req.body?.mode;
+      const phoneNumber = String(req.body?.phoneNumber || "")
+        .replace(/\\D/g, "");
 
       if (!["code", "qr"].includes(mode)) {
-        return res.status(400).json({ error: "Invalid connection mode." });
+        return res.status(400).json({
+          error: "Invalid connection mode."
+        });
       }
 
-      if (mode === "code" && !/^\d{8,15}$/.test(phoneNumber)) {
-        return res.status(400).json({ error: "Enter a valid phone number." });
+      if (mode === "code" && !/^\\d{8,15}$/.test(phoneNumber)) {
+        return res.status(400).json({
+          error: "Enter a valid phone number with country code."
+        });
       }
 
       const requestId = crypto.randomUUID();
 
-      requests.set(requestId, {
+      saveRequest(requestId, {
         status: "starting",
         code: null,
         qr: null,
         message: "Starting WhatsApp connection..."
       });
 
-      const result = await manager.startPairingSession({
-        requestId,
-        mode,
-        phoneNumber: mode === "code" ? phoneNumber : null
-      });
-
-      if (result && typeof result === "object") {
-        requests.set(requestId, {
-          ...requests.get(requestId),
-          ...result
+      try {
+        const result = await manager.startPairingSession({
+          requestId,
+          mode,
+          phoneNumber: mode === "code" ? phoneNumber : null
         });
+
+        if (result && typeof result === "object") {
+          saveRequest(requestId, result);
+        }
+      } catch (error) {
+        saveRequest(requestId, {
+          status: "failed",
+          message: error.message || "Could not start pairing."
+        });
+
+        throw error;
       }
 
       return res.json({ requestId });
 
     } catch (error) {
       console.error("Pairing request error:", error);
+
       return res.status(500).json({
         error: error.message || "Could not start pairing."
       });
@@ -605,8 +693,11 @@ async function copyQR() {
         ...(managerStatus || {})
       };
 
-      if (status.qr && typeof status.qr === "string" &&
-          !status.qr.startsWith("data:")) {
+      if (
+        status.qr &&
+        typeof status.qr === "string" &&
+        !status.qr.startsWith("data:")
+      ) {
         status.qr = await QRCode.toDataURL(status.qr, {
           width: 300,
           margin: 2,
@@ -617,14 +708,13 @@ async function copyQR() {
         });
       }
 
-      if (status.status === "connected" || status.status === "failed") {
-        requests.set(requestId, status);
-      }
+      saveRequest(requestId, status);
 
       return res.json(status);
 
     } catch (error) {
       console.error("Pairing status error:", error);
+
       return res.status(500).json({
         error: "Unable to retrieve connection status."
       });
