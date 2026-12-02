@@ -269,8 +269,25 @@ function finishRequest(request) {
       const requestId = crypto.randomUUID();
       saveRequest(requestId, { status: "starting", code: null, qr: null, message: "Starting WhatsApp connection..." });
       try {
-        const result = await manager.startPairingSession({ requestId, mode, phoneNumber: mode === "code" ? phoneNumber : null });
-        if (result && typeof result === "object") saveRequest(requestId, result);
+        const result = await manager.startPairingSession({
+  requestId,
+  mode,
+  phoneNumber: mode === "code" ? phoneNumber : null
+});
+
+if (result && typeof result === "object") {
+  saveRequest(requestId, {
+    requestId,
+    mode: result.mode || mode,
+    status: result.status || "starting",
+    phoneNumber: result.phoneNumber || phoneNumber || null,
+    code: result.pairingCode || null,
+    qr: result.qr || null,
+    connected: Boolean(result.connected),
+    message: result.error || null,
+    createdAt: result.createdAt || Date.now()
+  });
+}
       } catch (error) {
         saveRequest(requestId, { status: "failed", message: "Could not start pairing. Please try again." });
         throw error;
