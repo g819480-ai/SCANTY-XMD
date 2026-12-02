@@ -1,628 +1,637 @@
+
 const express = require("express");
-const path = require("path");
+const QRCode = require("qrcode");
+const crypto = require("crypto");
 
-const app = express();
+const router = express.Router();
 
-app.use(express.json());
-app.use(express.urlencoded({ extended: true }));
+let manager = null;
+const requests = new Map();
 
-const PORT = process.env.PORT || 3000;
-const BOT_NAME = process.env.BOT_NAME || "SCANTY XMD";
+function configurePairingServer(sessionManager) {
+  manager = sessionManager;
 
-const WELCOME_IMAGE =
-  "https://i.ibb.co/q3Ygtv02/welcome.jpg";
+  router.use(express.json());
 
-const DEVELOPER = "233538573022";
-
-/*
-|--------------------------------------------------------------------------
-| SESSION MANAGER
-|--------------------------------------------------------------------------
-|
-| index.js will provide these functions.
-|
-*/
-
-let startUserSession = null;
-let getSessionStatus = null;
-
-function configurePairingServer(manager) {
-  startUserSession = manager.startUserSession;
-  getSessionStatus = manager.getSessionStatus;
-}
-
-/*
-|--------------------------------------------------------------------------
-| HOME / PAIRING PAGE
-|--------------------------------------------------------------------------
-*/
-
-app.get("/", (req, res) => {
-  res.send(`
-<!DOCTYPE html>
+  router.get("/", (req, res) => {
+    res.type("html").send(`<!DOCTYPE html>
 <html lang="en">
-
 <head>
-
 <meta charset="UTF-8">
-
-<meta
-  name="viewport"
-  content="width=device-width, initial-scale=1.0"
->
-
-<title>${BOT_NAME} Pair</title>
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>SCANTY XMD | Connect WhatsApp</title>
 
 <style>
-
 * {
   box-sizing: border-box;
+  margin: 0;
+  padding: 0;
 }
 
 body {
-  margin: 0;
   min-height: 100vh;
-  font-family:
-    -apple-system,
-    BlinkMacSystemFont,
-    "Segoe UI",
-    sans-serif;
-
+  padding: 25px 15px;
+  font-family: Arial, sans-serif;
+  color: #eafcff;
   background:
-    radial-gradient(
-      circle at top,
-      #172554 0%,
-      #020617 55%,
-      #000 100%
-    );
-
-  color: white;
-
+    radial-gradient(circle at 15% 15%, #073b50 0, transparent 35%),
+    radial-gradient(circle at 85% 85%, #351b12 0, transparent 35%),
+    #050b12;
   display: flex;
-  align-items: center;
   justify-content: center;
-
-  padding: 20px;
+  align-items: center;
+  overflow-x: hidden;
 }
 
-.card {
+body:before {
+  content: "";
+  position: fixed;
+  inset: 0;
+  pointer-events: none;
+  opacity: .12;
+  background-image:
+    linear-gradient(#00d9ff 1px, transparent 1px),
+    linear-gradient(90deg, #00d9ff 1px, transparent 1px);
+  background-size: 35px 35px;
+}
+
+.container {
   width: 100%;
-  max-width: 430px;
+  max-width: 440px;
+  position: relative;
+  z-index: 1;
+}
 
-  background: rgba(15, 23, 42, 0.92);
-
-  border: 1px solid rgba(255,255,255,0.08);
-
-  border-radius: 22px;
-
-  padding: 25px;
-
+.header {
   text-align: center;
-
-  box-shadow:
-    0 25px 80px rgba(0,0,0,0.45);
+  margin-bottom: 22px;
 }
 
 .logo {
-  width: 100%;
-  border-radius: 16px;
-  margin-bottom: 20px;
+  width: 76px;
+  height: 76px;
+  margin: 0 auto 14px;
+  display: grid;
+  place-items: center;
+  border: 1px solid #00dfff;
+  border-radius: 20px;
+  color: #00eaff;
+  font-size: 25px;
+  font-weight: 900;
+  background: linear-gradient(145deg, #102b39, #08121c);
+  box-shadow: 0 0 25px #00cfff44, inset 0 0 18px #00cfff22;
 }
 
 h1 {
-  margin: 5px 0;
-  font-size: 27px;
+  font-size: 25px;
+  letter-spacing: 3px;
+  color: #f3fdff;
+  text-shadow: 0 0 15px #00cfff88;
 }
 
 .subtitle {
-  color: #94a3b8;
-  font-size: 14px;
-  line-height: 1.6;
+  color: #8aaab7;
+  font-size: 12px;
+  margin-top: 8px;
+  letter-spacing: 1.5px;
+}
+
+.panel {
+  padding: 22px;
+  border: 1px solid #087d91;
+  border-radius: 16px;
+  background: linear-gradient(145deg, #101e29ee, #09131dee);
+  box-shadow:
+    0 0 28px #00cfff18,
+    inset 0 0 20px #00cfff08;
+  position: relative;
+}
+
+.panel:before,
+.panel:after {
+  content: "";
+  position: absolute;
+  width: 35px;
+  height: 3px;
+  background: #00eaff;
+  box-shadow: 0 0 12px #00eaff;
+}
+
+.panel:before {
+  top: -1px;
+  left: 22px;
+}
+
+.panel:after {
+  bottom: -1px;
+  right: 22px;
+}
+
+.section-title {
+  font-size: 13px;
+  color: #00eaff;
+  letter-spacing: 2px;
+  margin-bottom: 17px;
+  text-align: center;
+}
+
+.tabs {
+  display: flex;
+  gap: 9px;
+  margin-bottom: 22px;
+}
+
+.tab {
+  flex: 1;
+  padding: 12px 5px;
+  border: 1px solid #245363;
+  border-radius: 8px;
+  color: #9bb9c4;
+  background: #0a1720;
+  font-weight: bold;
+  cursor: pointer;
+}
+
+.tab.active {
+  color: #00131a;
+  background: #00dfff;
+  border-color: #00eaff;
+  box-shadow: 0 0 17px #00dfff55;
+}
+
+label {
+  display: block;
+  font-size: 12px;
+  color: #9bb9c4;
+  margin-bottom: 9px;
 }
 
 input {
   width: 100%;
-
   padding: 15px;
-
-  margin-top: 18px;
-
-  border-radius: 12px;
-
-  border: 1px solid #334155;
-
+  border: 1px solid #236173;
+  border-radius: 8px;
   outline: none;
-
-  background: #020617;
-
+  background: #07121b;
   color: white;
-
   font-size: 16px;
+  margin-bottom: 14px;
 }
 
 input:focus {
-  border-color: #22c55e;
+  border-color: #00eaff;
+  box-shadow: 0 0 12px #00dfff33;
 }
 
-button {
+.generate {
   width: 100%;
-
-  margin-top: 12px;
-
   padding: 15px;
-
   border: 0;
-
-  border-radius: 12px;
-
-  background: #22c55e;
-
-  color: #052e16;
-
-  font-size: 16px;
-
-  font-weight: 800;
-
+  border-radius: 8px;
+  color: #00131a;
+  background: linear-gradient(90deg, #00dfff, #00ffa6);
+  font-weight: 900;
+  letter-spacing: 1.5px;
   cursor: pointer;
+  box-shadow: 0 0 18px #00dfff33;
 }
 
-button:disabled {
+.generate:disabled {
   opacity: .55;
-  cursor: not-allowed;
+  cursor: wait;
+}
+
+.result {
+  display: none;
+  margin-top: 20px;
+  padding: 17px;
+  border: 1px solid #176b7c;
+  border-radius: 10px;
+  background: #07141d;
+  text-align: center;
+}
+
+.result-title {
+  font-size: 11px;
+  color: #86aab7;
+  letter-spacing: 2px;
+  margin-bottom: 13px;
 }
 
 .code {
-  display: none;
-
-  margin-top: 20px;
-
-  padding: 18px;
-
-  border-radius: 14px;
-
-  background: #020617;
-
-  border: 1px dashed #22c55e;
-}
-
-.code-label {
-  color: #94a3b8;
-  font-size: 12px;
-  margin-bottom: 8px;
-}
-
-.code-value {
-  color: #4ade80;
-
-  font-size: 28px;
-
+  font-size: 30px;
   font-weight: 900;
-
-  letter-spacing: 5px;
+  letter-spacing: 7px;
+  color: #00edff;
+  text-shadow: 0 0 15px #00dfff77;
+  overflow-wrap: anywhere;
+  margin: 12px 0;
 }
 
-.instructions {
-  display: none;
+.qr-image {
+  width: 220px;
+  height: 220px;
+  max-width: 100%;
+  padding: 10px;
+  background: white;
+  border-radius: 10px;
+  object-fit: contain;
+  margin: 5px auto 14px;
+}
 
-  margin-top: 15px;
+.copy {
+  padding: 11px 18px;
+  border: 1px solid #00dfff;
+  border-radius: 7px;
+  background: #0b2631;
+  color: #00eaff;
+  font-weight: bold;
+  cursor: pointer;
+  margin: 5px;
+}
 
-  padding: 14px;
+.status {
+  margin-top: 17px;
+  padding: 12px;
+  border-radius: 7px;
+  background: #0c2029;
+  color: #00eaff;
+  font-size: 12px;
+  text-align: center;
+}
 
-  border-radius: 12px;
-
-  background: rgba(34,197,94,.08);
-
-  color: #cbd5e1;
-
-  font-size: 13px;
-
-  line-height: 1.6;
+.dot {
+  display: inline-block;
+  width: 8px;
+  height: 8px;
+  border-radius: 50%;
+  background: #ffad33;
+  margin-right: 7px;
+  box-shadow: 0 0 9px currentColor;
 }
 
 .footer {
-  margin-top: 20px;
+  text-align: center;
+  margin-top: 18px;
+  color: #66838e;
+  font-size: 11px;
+  letter-spacing: 1px;
+}
 
-  color: #64748b;
+.hidden {
+  display: none !important;
+}
 
-  font-size: 12px;
+.notice {
+  color: #7899a5;
+  font-size: 11px;
+  text-align: center;
+  margin-top: 13px;
+  line-height: 1.6;
 }
 
 </style>
-
 </head>
 
 <body>
+<div class="container">
 
-<div class="card">
+  <header class="header">
+    <div class="logo">SX</div>
+    <h1>SCANTY XMD</h1>
+    <p class="subtitle">WHATSAPP CONNECTION PORTAL</p>
+  </header>
 
-<img
-  class="logo"
-  src="${WELCOME_IMAGE}"
-  alt="${BOT_NAME}"
->
+  <main class="panel">
+    <div class="section-title">〔 CONNECT YOUR WHATSAPP 〕</div>
 
-<h1>${BOT_NAME}</h1>
+    <div class="tabs">
+      <button class="tab active" id="codeTab" onclick="setMode('code')">
+        PAIR CODE
+      </button>
+      <button class="tab" id="qrTab" onclick="setMode('qr')">
+        QR CODE
+      </button>
+    </div>
 
-<div class="subtitle">
-  Connect your WhatsApp to your Mini Bot
-</div>
+    <div id="phoneSection">
+      <label for="phone">WHATSAPP PHONE NUMBER</label>
+      <input
+        id="phone"
+        type="tel"
+        placeholder="233XXXXXXXXX"
+        autocomplete="tel"
+      >
+      <button class="generate" id="generate" onclick="generateConnection()">
+        GENERATE PAIRING CODE
+      </button>
+    </div>
 
-<input
-  id="phone"
-  type="tel"
-  inputmode="numeric"
-  autocomplete="tel"
-  placeholder="233XXXXXXXXXX"
-/>
+    <div class="result" id="result">
+      <div class="result-title" id="resultTitle">YOUR PAIRING CODE</div>
 
-<button id="pairButton" onclick="getPairingCode()">
-  Get Pairing Code
-</button>
+      <div id="codeArea">
+        <div class="code" id="pairCode">--------</div>
+        <button class="copy" onclick="copyCode()">COPY CODE</button>
+      </div>
 
-<div id="codeBox" class="code">
+      <div id="qrArea" class="hidden">
+        <img id="qrImage" class="qr-image" alt="WhatsApp QR code">
+        <br>
+        <button class="copy" onclick="copyQR()">COPY QR IMAGE</button>
+      </div>
 
-  <div class="code-label">
-    YOUR WHATSAPP PAIRING CODE
-  </div>
+      <div class="status" id="status">
+        <span class="dot"></span>
+        Waiting for connection...
+      </div>
+    </div>
 
-  <div id="code" class="code-value">
-  </div>
+    <p class="notice">
+      Keep this page open while connecting your WhatsApp account.
+      Never share your pairing code or QR code with anyone.
+    </p>
+  </main>
 
-</div>
-
-<div id="instructions" class="instructions">
-
-  Open WhatsApp on your phone.
-
-  <br><br>
-
-  Go to:
-
-  <b>Linked Devices → Link with phone number</b>
-
-  <br><br>
-
-  Enter the code shown above.
-
-</div>
-
-<div class="footer">
-  Developer: ${DEVELOPER}
-</div>
+  <footer class="footer">
+    SCANTY XMD • SECURE WHATSAPP LINKING
+  </footer>
 
 </div>
 
 <script>
-
-async function getPairingCode() {
-
-  const phone =
-    document
-      .getElementById("phone")
-      .value
-      .replace(/\\D/g, "");
-
-  const button =
-    document.getElementById("pairButton");
-
-  const codeBox =
-    document.getElementById("codeBox");
-
-  const instructions =
-    document.getElementById("instructions");
-
-  const codeElement =
-    document.getElementById("code");
-
-  if (!phone) {
-
-    alert(
-      "Enter your WhatsApp number with country code."
-    );
-
-    return;
-
-  }
-
-  if (phone.length < 8) {
-
-    alert(
-      "Enter a valid WhatsApp number."
-    );
-
-    return;
-
-  }
-
-  button.disabled = true;
-
-  button.textContent =
-    "Generating pairing code...";
-
-  codeBox.style.display = "none";
-
-  instructions.style.display = "none";
-
-  try {
-
-    const response =
-      await fetch("/pair", {
-
-        method: "POST",
-
-        headers: {
-          "Content-Type":
-            "application/json"
-        },
-
-        body: JSON.stringify({
-          phone
-        })
-
-      });
-
-    const data =
-      await response.json();
-
-    if (!response.ok ||
-        !data.success) {
-
-      throw new Error(
-        data.error ||
-        "Unable to generate pairing code."
-      );
-
-    }
-
-    codeElement.textContent =
-      data.code;
-
-    codeBox.style.display =
-      "block";
-
-    instructions.style.display =
-      "block";
-
-  } catch (error) {
-
-    alert(error.message);
-
-  } finally {
-
-    button.disabled = false;
-
-    button.textContent =
-      "Get Pairing Code";
-
-  }
-
-}
-
-</script>
-
-</body>
-</html>
-  `);
-});
-
-/*
-|--------------------------------------------------------------------------
-| REQUEST PAIRING CODE
-|--------------------------------------------------------------------------
-*/
-
-app.post("/pair", async (req, res) => {
-
-  try {
-
-    if (!startUserSession) {
-
-      return res.status(503).json({
-        success: false,
-        error:
-          "Session manager is not ready."
-      });
-
-    }
-
-    let phone =
-      String(req.body.phone || "")
-        .replace(/\D/g, "");
-
-    if (!phone) {
-
-      return res.status(400).json({
-        success: false,
-        error:
-          "Phone number is required."
-      });
-
-    }
-
-    /*
-    |
-    | We use the phone number as the initial
-    | user identifier.
-    |
-    | Later the platform can assign its own
-    | permanent user ID.
-    |
-    */
-
-    const userId =
-      `wa_${phone}`;
-
-    const session =
-      await startUserSession(
-        userId,
-        phone
-      );
-
-    /*
-    |--------------------------------------------------------------------------
-    | Already connected
-    |--------------------------------------------------------------------------
-    */
-
-    if (
-      session.sock?.user
-    ) {
-
-      return res.json({
-        success: true,
-        connected: true,
-        code: null,
-        message:
-          "WhatsApp is already connected."
-      });
-
-    }
-
-    /*
-    |--------------------------------------------------------------------------
-    | WAIT FOR PAIRING CODE
-    |--------------------------------------------------------------------------
-    */
-
-    let attempts = 0;
-
-    const maxAttempts = 30;
-
-    const waitForCode =
-      setInterval(async () => {
-
-        attempts++;
-
-        const current =
-          getSessionStatus
-            ? getSessionStatus(userId)
-            : null;
-
-        if (
-          current?.pairingCode
-        ) {
-
-          clearInterval(
-            waitForCode
-          );
-
-          return res.json({
-            success: true,
-            connected: false,
-            code:
-              current.pairingCode
-          });
-
-        }
-
-        if (
-          current?.connected
-        ) {
-
-          clearInterval(
-            waitForCode
-          );
-
-          return res.json({
-            success: true,
-            connected: true,
-            code: null
-          });
-
-        }
-
-        if (
-          attempts >= maxAttempts
-        ) {
-
-          clearInterval(
-            waitForCode
-          );
-
-          return res.status(408).json({
-            success: false,
-            error:
-              "Pairing code generation timed out. Try again."
-          });
-
-        }
-
-      }, 500);
-
-  } catch (error) {
-
-    console.error(
-      "Pairing error:",
-      error
-    );
-
-    if (!res.headersSent) {
-
-      return res.status(500).json({
-        success: false,
-        error:
-          "Failed to start WhatsApp pairing."
-      });
-
-    }
-
-  }
-
-});
-
-/*
-|--------------------------------------------------------------------------
-| SESSION STATUS
-|--------------------------------------------------------------------------
-*/
-
-app.get(
-  "/status/:userId",
-  (req, res) => {
-
-    if (!getSessionStatus) {
-
-      return res.status(503).json({
-        error:
-          "Session manager is not ready."
-      });
-
-    }
-
-    const status =
-      getSessionStatus(
-        req.params.userId
-      );
-
-    res.json(status);
-
-  }
-);
-
-/*
-|--------------------------------------------------------------------------
-| START SERVER
-|--------------------------------------------------------------------------
-*/
-
-function startPairingServer() {
-
-  app.listen(
-    PORT,
-    "0.0.0.0",
-    () => {
-
-      console.log(
-        `${BOT_NAME} pairing site running on port ${PORT}`
-      );
-
-    }
+let mode = "code";
+let requestId = null;
+let polling = null;
+
+function setMode(selected) {
+  mode = selected;
+
+  document.getElementById("codeTab").classList.toggle(
+    "active", mode === "code"
   );
 
+  document.getElementById("qrTab").classList.toggle(
+    "active", mode === "qr"
+  );
+
+  document.getElementById("phoneSection").classList.toggle(
+    "hidden", mode === "qr"
+  );
+
+  document.getElementById("generate").textContent =
+    mode === "code" ? "GENERATE PAIRING CODE" : "GENERATE QR CODE";
+
+  document.getElementById("result").style.display = "none";
+
+  if (polling) clearInterval(polling);
 }
 
-module.exports = {
-  app,
-  startPairingServer,
-  configurePairingServer
-};
+function setStatus(message) {
+  document.getElementById("status").innerHTML =
+    '<span class="dot"></span>' + message;
+}
+
+async function generateConnection() {
+  const phone = document.getElementById("phone").value.trim();
+
+  if (mode === "code" && !/^\\d{8,15}$/.test(phone)) {
+    alert("Enter your phone number with country code, numbers only.");
+    return;
+  }
+
+  const button = document.getElementById("generate");
+  button.disabled = true;
+  button.textContent = "CONNECTING...";
+
+  document.getElementById("result").style.display = "block";
+  document.getElementById("codeArea").classList.toggle(
+    "hidden", mode !== "code"
+  );
+  document.getElementById("qrArea").classList.toggle(
+    "hidden", mode !== "qr"
+  );
+
+  document.getElementById("resultTitle").textContent =
+    mode === "code" ? "YOUR PAIRING CODE" : "SCAN WITH WHATSAPP";
+
+  document.getElementById("pairCode").textContent = "--------";
+  setStatus("Preparing WhatsApp connection...");
+
+  if (polling) clearInterval(polling);
+
+  try {
+    const response = await fetch("/api/pair", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        mode,
+        phoneNumber: phone
+      })
+    });
+
+    const data = await response.json();
+
+    if (!response.ok) {
+      throw new Error(data.error || "Unable to start connection.");
+    }
+
+    requestId = data.requestId;
+
+    if (!requestId) {
+      throw new Error("Connection request was not created.");
+    }
+
+    await checkStatus();
+
+    polling = setInterval(checkStatus, 2000);
+
+  } catch (error) {
+    setStatus(error.message);
+    button.disabled = false;
+    button.textContent =
+      mode === "code" ? "GENERATE PAIRING CODE" : "GENERATE QR CODE";
+  }
+}
+
+async function checkStatus() {
+  if (!requestId) return;
+
+  try {
+    const response = await fetch(
+      "/api/pair/status/" + encodeURIComponent(requestId)
+    );
+
+    const data = await response.json();
+
+    if (!response.ok) {
+      throw new Error(data.error || "Unable to check connection.");
+    }
+
+    if (data.code) {
+      document.getElementById("pairCode").textContent = data.code;
+    }
+
+    if (data.qr) {
+      document.getElementById("qrImage").src = data.qr;
+    }
+
+    if (data.status === "connected") {
+      setStatus("WhatsApp connected successfully!");
+      stopPolling();
+    } else if (data.status === "failed") {
+      setStatus(data.message || "Connection failed. Try again.");
+      stopPolling();
+    } else if (data.status === "qr") {
+      setStatus("QR ready. Scan it using WhatsApp.");
+    } else if (data.status === "code") {
+      setStatus("Pairing code ready. Enter it in WhatsApp.");
+    } else {
+      setStatus(data.message || "Waiting for WhatsApp connection...");
+    }
+
+  } catch (error) {
+    setStatus(error.message);
+  }
+}
+
+function stopPolling() {
+  if (polling) clearInterval(polling);
+  polling = null;
+
+  const button = document.getElementById("generate");
+  button.disabled = false;
+  button.textContent =
+    mode === "code" ? "GENERATE PAIRING CODE" : "GENERATE QR CODE";
+}
+
+async function copyCode() {
+  const code = document.getElementById("pairCode").textContent;
+
+  if (!code || code === "--------") return;
+
+  try {
+    await navigator.clipboard.writeText(code);
+    setStatus("Pairing code copied!");
+  } catch {
+    setStatus("Unable to copy. Please select the code manually.");
+  }
+}
+
+async function copyQR() {
+  const image = document.getElementById("qrImage");
+
+  if (!image.src) return;
+
+  try {
+    const response = await fetch(image.src);
+    const blob = await response.blob();
+
+    await navigator.clipboard.write([
+      new ClipboardItem({ [blob.type]: blob })
+    ]);
+
+    setStatus("QR image copied!");
+  } catch {
+    setStatus("QR image copying is not supported by this browser.");
+  }
+}
+</script>
+</body>
+</html>`);
+  });
+
+  router.post("/api/pair", async (req, res) => {
+    try {
+      const mode = req.body.mode;
+      const phoneNumber = String(req.body.phoneNumber || "")
+        .replace(/\D/g, "");
+
+      if (!["code", "qr"].includes(mode)) {
+        return res.status(400).json({ error: "Invalid connection mode." });
+      }
+
+      if (mode === "code" && !/^\d{8,15}$/.test(phoneNumber)) {
+        return res.status(400).json({ error: "Enter a valid phone number." });
+      }
+
+      const requestId = crypto.randomUUID();
+
+      requests.set(requestId, {
+        status: "starting",
+        code: null,
+        qr: null,
+        message: "Starting WhatsApp connection..."
+      });
+
+      const result = await manager.startPairingSession({
+        requestId,
+        mode,
+        phoneNumber: mode === "code" ? phoneNumber : null
+      });
+
+      if (result && typeof result === "object") {
+        requests.set(requestId, {
+          ...requests.get(requestId),
+          ...result
+        });
+      }
+
+      return res.json({ requestId });
+
+    } catch (error) {
+      console.error("Pairing request error:", error);
+      return res.status(500).json({
+        error: error.message || "Could not start pairing."
+      });
+    }
+  });
+
+  router.get("/api/pair/status/:requestId", async (req, res) => {
+    try {
+      const requestId = req.params.requestId;
+      const localStatus = requests.get(requestId);
+
+      if (!localStatus) {
+        return res.status(404).json({
+          error: "Connection request not found. Start again."
+        });
+      }
+
+      const managerStatus = await manager.getPairingStatus(requestId);
+
+      const status = {
+        ...localStatus,
+        ...(managerStatus || {})
+      };
+
+      if (status.qr && typeof status.qr === "string" &&
+          !status.qr.startsWith("data:")) {
+        status.qr = await QRCode.toDataURL(status.qr, {
+          width: 300,
+          margin: 2,
+          color: {
+            dark: "#07121b",
+            light: "#ffffff"
+          }
+        });
+      }
+
+      if (status.status === "connected" || status.status === "failed") {
+        requests.set(requestId, status);
+      }
+
+      return res.json(status);
+
+    } catch (error) {
+      console.error("Pairing status error:", error);
+      return res.status(500).json({
+        error: "Unable to retrieve connection status."
+      });
+    }
+  });
+
+  return router;
+}
+
+module.exports = { configurePairingServer };
