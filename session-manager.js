@@ -151,8 +151,8 @@ async function requestPairingCode(session, sock) {
     session.sock !== sock
   ) return;
 
-  // requestPairingCode is triggered from connection.update after Baileys reports
-  // its connection lifecycle, not from an independent wall-clock timer.
+  // The QR update is Baileys' readiness signal for an unregistered socket,
+  // including when the customer chose phone-number pairing instead of scanning.
   session.pairingCodeRequested = true;
   try {
     const code = await sock.requestPairingCode(session.phoneNumber);
@@ -244,13 +244,16 @@ async function onConnectionUpdate(session, sock, update) {
     session.message = "QR code ready. Scan using WhatsApp.";
   }
 
-  if (connection === "connecting") {
-    if (session.status !== "qr" && session.status !== "code") {
-      session.status = "connecting";
-      session.message = "Connecting to WhatsApp...";
-    }
-    // Pair-code request is made once on Baileys' connection lifecycle event.
+  // For pair-code mode, call requestPairingCode once on the same Baileys QR
+  // readiness update. An initial "connecting" event alone is too early and can
+  // leave the underlying transport closed when the pairing IQ is sent.
+  if (qr && session.mode === "code") {
     await requestPairingCode(session, sock);
+  }
+
+  if (connection === "connecting" && session.status !== "qr" && session.status !== "code") {
+    session.status = "connecting";
+    session.message = "Connecting to WhatsApp...";
   }
 
   if (connection === "open" && !session.opening) {
