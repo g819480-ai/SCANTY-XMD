@@ -3,285 +3,35 @@ const makeWASocket = require("@whiskeysockets/baileys").default;
 const {
   DisconnectReason
 } = require("@whiskeysockets/baileys");
-const P = require("pino");
+
+const pino = require("pino");
+const crypto = require("crypto");
 
 const {
   useMongoAuthState,
+  getMongoAuth,
+  markWelcomeSent,
   WhatsAppAuth,
-  markWelcomeSent
+  listMongoUsers
 } = require("./mongo-auth");
 
 const { sendWelcome } = require("./welcome");
+const { handleMessage } = require("./message-handler");
 
 const sessions = new Map();
-const logger = P({ level: "silent" });
+const pairingRequests = new Map();
 
-const sleep = (ms) =>
-  new Promise((resolve) => setTimeout(resolve, ms));
+const PAIRING_CODE_DELAY = Math.max(
+  1000,
+  Number(process.env.PAIRING_CODE_DELAY || 3000)
+);
 
-function normalizePhoneNumber(number) {
+function normalizeNumber(number) {
   return String(number || "").replace(/\D/g, "");
 }
 
-function createUserId(phoneNumber) {
-  return normalizePhoneNumber(phoneNumber);
-}
-
-function getOwnerJid(session) {
-  if (session.ownerJid) return session.ownerJid;
-
-  if (session.sock?.user?.id) {
-    return session.sock.user.id;
-  }
-
-  if (session.phoneNumber) {
-    return `${session.phoneNumber}@s.whatsapp.net`;
-  }
-
-  return null;
-}
-
-async function startUserSession(userId, phoneNumber) {
-  if (!userId) {
-    throw new Error("userId is required");
-  }
-
-  phoneNumber = normalizePhoneNumber(phoneNumber);
-
-  let session = sessions.get(userId);
-
-  if (session?.sock && session.status !== "closed") {
-    if (phoneNumber) session.phoneNumber = phoneNumber;
-    return session;
-  }
-
-  session = {
-    userId,
-    phoneNumber: phoneNumber || null,
-    ownerJid: null,
-    sock: null,
-    status: "starting",
-    pairingCode: null,
-    pairingError: null,
-    connectedAt: null,
-    reconnecting: false,
-    manuallyStopped: false
-  };
-
-  sessions.set(userId, session);
-
-  await connectSession(session);
-
-  return session;
-}
-
-async function connectSession(session) {
-  const { userId } = session;
-
-  try {
-    session.status = "connecting";
-
-    const { state, saveCreds } =
-      await useMongoAuthState(userId);
-
-    const sock = makeWASocket({
-      auth: state,
-      logger,
-      printQRInTerminal: false,
-      browser: ["SCANTY XMD", "Chrome", "1.0.0"],
-      markOnlineOnConnect: false,
-      syncFullHistory: false,
-      generateHighQualityLinkPreview: false
-    });
-
-    session.sock = sock;
-
-    sock.ev.on("creds.update", async () => {
-      try {
-        await saveCreds();
-      } catch (error) {
-        console.error(
-          `[${userId}] Credential save failed:`,
-          error.message
-        );
-      }
-    });
-
-    sock.ev.on("connection.update", async (update) => {
-      const { connection, lastDisconnect } = update;
-
-      if (connection === "connecting") {
-        session.status = "connecting";
-      }
-
-      if (connection === "open") {
-        session.status = "connected";
-        session.connectedAt = new Date();
-
-        const linkedId = sock.user?.id;
-
-        if (linkedId) {
-          session.ownerJid = linkedId;
-          session.phoneNumber =
-            linkedId.split("@")[0].split(":")[0];
-
-          await WhatsAppAuth.updateOne(
-            { userId },
-            {
-              $set: {
-                ownerJid: session.ownerJid,
-                phoneNumber: session.phoneNumber
-              }
-            }
-          );
-        }
-
-        console.log(`[${userId}] WhatsApp connected`);
-
-        try {
-          const authRecord =
-            await WhatsAppAuth.findOne({ userId }).lean();
-
-          if (!authRecord?.welcomeSent && session.ownerJid) {
-            await sendWelcome(sock, session.ownerJid);
-            await markWelcomeSent(userId);
-            console.log(`[${userId}] Welcome message processed`);
-          }
-        } catch (error) {
-          console.error(
-            `[${userId}] Welcome message error:`,
-            error.message
-          );
-        }
-      }
-
-      if (connection === "close") {
-        session.status = "closed";
-        session.pairingCode = null;
-
-        const statusCode =
-          lastDisconnect?.error?.output?.statusCode;
-
-        const loggedOut =
-          statusCode === DisconnectReason.loggedOut;
-
-        console.log(
-          `[${userId}] Connection closed. Code: ${statusCode || "unknown"}`
-        );
-
-        if (
-          !loggedOut &&
-          !session.manuallyStopped &&
-          sessions.get(userId) === session &&
-          !session.reconnecting
-        ) {
-          session.reconnecting = true;
-
-          setTimeout(async () => {
-            try {
-              session.reconnecting = false;
-
-              if (
-                session.manuallyStopped ||
-                sessions.get(userId) !== session
-              ) {
-                return;
-              }
-
-              await connectSession(session);
-            } catch (error) {
-              console.error(
-                `[${userId}] Reconnection failed:`,
-                error.message
-              );
-            }
-          }, 5000);
-        } else if (loggedOut) {
-          console.log(`[${userId}] Account logged out`);
-          sessions.delete(userId);
-        }
-      }
-    });
-
-    sock.ev.on("messages.upsert", async ({ messages, type }) => {
-      if (type !== "notify") return;
-
-      for (const message of messages) {
-        try {
-          const { handleMessage } = require("./message-handler");
-
-          await handleMessage(sock, message, session);
-        } catch (error) {
-          console.error(
-            `[${userId}] Message handler error:`,
-            error.message
-          );
-        }
-      }
-    });
-
-    if (!state.creds.registered && session.phoneNumber) {
-      await sleep(Number(process.env.PAIRING_CODE_DELAY) || 3000);
-
-      if (
-        sessions.get(userId) === session &&
-        session.status !== "closed" &&
-        !session.manuallyStopped
-      ) {
-        try {
-          const code = await sock.requestPairingCode(
-            session.phoneNumber
-          );
-
-          session.pairingCode = code;
-          session.status = "pairing";
-          console.log(`[${userId}] Pairing code generated`);
-        } catch (error) {
-          session.pairingError = error.message;
-          console.error(
-            `[${userId}] Pairing code error:`,
-            error.message
-          );
-        }
-      }
-    }
-
-    return session;
-  } catch (error) {
-    session.status = "error";
-    session.pairingError = error.message;
-
-    console.error(
-      `[${userId}] Session startup failed:`,
-      error.message
-    );
-
-    throw error;
-  }
-}
-
-async function stopUserSession(userId) {
-  const session = sessions.get(userId);
-
-  if (!session) return false;
-
-  session.manuallyStopped = true;
-  session.status = "closed";
-
-  try {
-    if (session.sock) {
-      session.sock.end(undefined);
-    }
-  } catch (error) {
-    console.error(
-      `[${userId}] Stop error:`,
-      error.message
-    );
-  }
-
-  sessions.delete(userId);
-
-  return true;
+function getOwnerJid(sock) {
+  return sock?.user?.id || null;
 }
 
 function getSession(userId) {
@@ -289,68 +39,367 @@ function getSession(userId) {
 }
 
 function getSessionStatus(userId) {
+  const session = getSession(userId);
+
+  if (!session) return "offline";
+
+  return session.status;
+}
+
+function getAllSessions() {
+  return [...sessions.values()].map(session => ({
+    userId: session.userId,
+    phoneNumber: session.phoneNumber,
+    status: session.status,
+    ownerJid: session.ownerJid
+  }));
+}
+
+async function updateAuthRecord(userId, values) {
+  await WhatsAppAuth.updateOne(
+    { userId },
+    { $set: values }
+  );
+}
+
+async function closeSocket(session) {
+  if (!session || session.closed) return;
+
+  session.closed = true;
+  session.manualClose = true;
+
+  try {
+    if (session.sock) {
+      session.sock.end(new Error("Session closed"));
+    }
+  } catch (error) {
+    console.log("Socket close:", error.message);
+  }
+}
+
+async function startUserSession(userId, phoneNumber = null) {
+  if (!userId) {
+    throw new Error("A session identifier is required internally.");
+  }
+
+  const existing = sessions.get(userId);
+
+  if (existing && !existing.closed) {
+    return existing;
+  }
+
+  return connectSession({
+    userId,
+    phoneNumber,
+    requestId: null,
+    mode: "restore"
+  });
+}
+
+async function startPairingSession({
+  requestId,
+  mode,
+  phoneNumber
+}) {
+  if (!requestId) {
+    throw new Error("Missing internal pairing request.");
+  }
+
+  if (!["code", "qr"].includes(mode)) {
+    throw new Error("Invalid pairing mode.");
+  }
+
+  const number = normalizeNumber(phoneNumber);
+
+  if (mode === "code" && !/^\d{8,15}$/.test(number)) {
+    throw new Error("Enter a valid international phone number.");
+  }
+
+  // Phone-number sessions use a stable internal key.
+  // QR sessions receive an internal key that is never shown to customers.
+  const userId = mode === "code"
+    ? `phone_${number}`
+    : `qr_${crypto.randomUUID()}`;
+
+  const existing = sessions.get(userId);
+
+  if (existing && !existing.closed) {
+    if (existing.status === "connected") {
+      pairingRequests.set(requestId, userId);
+
+      return {
+        status: "connected",
+        message: "WhatsApp is already connected."
+      };
+    }
+
+    await closeSocket(existing);
+    sessions.delete(userId);
+  }
+
+  pairingRequests.set(requestId, userId);
+
+  const session = await connectSession({
+    userId,
+    phoneNumber: mode === "code" ? number : null,
+    requestId,
+    mode
+  });
+
+  return {
+    status: session.status,
+    message: session.message
+  };
+}
+
+async function connectSession({
+  userId,
+  phoneNumber,
+  requestId,
+  mode
+}) {
+  const auth = await useMongoAuthState(userId);
+
+  const session = {
+    userId,
+    phoneNumber,
+    requestId,
+    mode,
+    sock: null,
+    status: "starting",
+    code: null,
+    qr: null,
+    message: "Starting WhatsApp connection...",
+    ownerJid: null,
+    closed: false,
+    manualClose: false,
+    pairingCodeRequested: false,
+    reconnecting: false
+  };
+
+  sessions.set(userId, session);
+
+  const sock = makeWASocket({
+    auth: auth.state,
+    printQRInTerminal: false,
+    logger: pino({ level: "silent" }),
+    browser: ["SCANTY XMD", "Chrome", "1.0.0"],
+    markOnlineOnConnect: false,
+    syncFullHistory: false
+  });
+
+  session.sock = sock;
+
+  sock.ev.on("creds.update", auth.saveCreds);
+
+  sock.ev.on("messages.upsert", async ({ messages }) => {
+    if (sessions.get(userId) !== session || session.closed) return;
+
+    for (const message of messages || []) {
+      try {
+        await handleMessage(sock, message, session);
+      } catch (error) {
+        console.error("Message handler error:", error.message);
+      }
+    }
+  });
+
+  sock.ev.on("connection.update", async update => {
+    if (sessions.get(userId) !== session || session.closed) return;
+
+    const { connection, lastDisconnect, qr } = update;
+
+    if (qr && mode === "qr") {
+      session.qr = qr;
+      session.status = "qr";
+      session.message = "QR code ready. Scan using WhatsApp.";
+    }
+
+    if (connection === "connecting") {
+      session.status = "connecting";
+      session.message = "Connecting to WhatsApp...";
+    }
+
+    if (connection === "open") {
+      session.status = "connected";
+      session.message = "WhatsApp connected successfully.";
+      session.qr = null;
+
+      session.ownerJid = getOwnerJid(sock);
+
+      try {
+        await updateAuthRecord(userId, {
+          ownerJid: session.ownerJid,
+          phoneNumber: phoneNumber || session.ownerJid
+        });
+
+        const savedAuth = await getMongoAuth(userId);
+
+        if (!savedAuth?.welcomeSent) {
+          await sendWelcome(sock, session.ownerJid);
+          await markWelcomeSent(userId);
+        }
+      } catch (error) {
+        console.error("Connection setup error:", error.message);
+      }
+
+      console.log(
+        `SCANTY XMD connected: ${userId}`
+      );
+    }
+
+    if (connection === "close") {
+      session.status = "offline";
+      session.message = "WhatsApp connection closed.";
+
+      const statusCode =
+        lastDisconnect?.error?.output?.statusCode;
+
+      const loggedOut =
+        statusCode === DisconnectReason.loggedOut;
+
+      if (session.manualClose) return;
+
+      if (loggedOut) {
+        session.status = "logged_out";
+        session.message = "WhatsApp account logged out.";
+        console.log(`Session logged out: ${userId}`);
+        return;
+      }
+
+      if (!session.reconnecting) {
+        session.reconnecting = true;
+
+        setTimeout(async () => {
+          if (sessions.get(userId) !== session || session.manualClose) {
+            return;
+          }
+
+          try {
+            await closeSocket(session);
+            sessions.delete(userId);
+
+            await connectSession({
+              userId,
+              phoneNumber,
+              requestId,
+              mode
+            });
+          } catch (error) {
+            console.error("Reconnect error:", error.message);
+          }
+        }, 5000);
+      }
+    }
+  });
+
+  // Request a pairing code after the socket has initialized.
+  if (mode === "code" && phoneNumber && !auth.state.creds.registered) {
+    setTimeout(async () => {
+      if (
+        sessions.get(userId) !== session ||
+        session.closed ||
+        session.status === "connected" ||
+        session.pairingCodeRequested
+      ) {
+        return;
+      }
+
+      try {
+        session.pairingCodeRequested = true;
+
+        const code = await sock.requestPairingCode(phoneNumber);
+
+        if (sessions.get(userId) !== session || session.closed) return;
+
+        session.code = String(code).replace(/(.{4})/g, "$1 ").trim();
+        session.status = "code";
+        session.message = "Pairing code ready. Enter it in WhatsApp.";
+
+      } catch (error) {
+        session.status = "failed";
+        session.message = error.message || "Could not generate pairing code.";
+
+        console.error("Pairing code error:", error.message);
+      }
+    }, PAIRING_CODE_DELAY);
+  }
+
+  return session;
+}
+
+async function getPairingStatus(requestId) {
+  const userId = pairingRequests.get(requestId);
+
+  if (!userId) {
+    return {
+      status: "failed",
+      message: "Pairing request not found. Please start again."
+    };
+  }
+
   const session = sessions.get(userId);
 
   if (!session) {
     return {
-      userId,
-      status: "not_found",
-      connected: false,
-      pairingCode: null
+      status: "failed",
+      message: "WhatsApp session is unavailable."
     };
   }
 
   return {
-    userId: session.userId,
-    phoneNumber: session.phoneNumber,
-    ownerJid: session.ownerJid,
     status: session.status,
-    connected: session.status === "connected",
-    pairingCode: session.pairingCode,
-    pairingError: session.pairingError,
-    connectedAt: session.connectedAt
+    code: session.code,
+    qr: session.qr,
+    message: session.message
   };
 }
 
-function getAllSessions() {
-  return Array.from(sessions.values()).map((session) =>
-    getSessionStatus(session.userId)
-  );
+async function stopUserSession(userId) {
+  const session = sessions.get(userId);
+
+  if (!session) return false;
+
+  await closeSocket(session);
+  sessions.delete(userId);
+
+  return true;
 }
 
 async function restoreSessions() {
-  const records = await WhatsAppAuth.find({
-    "creds.registered": true
-  }).lean();
+  try {
+    const users = await listMongoUsers();
 
-  console.log(`Restoring ${records.length} WhatsApp sessions`);
+    for (const user of users || []) {
+      if (!user.userId || !user.creds?.registered) continue;
 
-  for (const record of records) {
-    try {
-      const phoneNumber =
-        record.phoneNumber ||
-        record.ownerJid?.split("@")[0].split(":")[0] ||
-        record.userId;
+      try {
+        await startUserSession(
+          user.userId,
+          user.phoneNumber || null
+        );
 
-      await startUserSession(record.userId, phoneNumber);
-
-      await sleep(1000);
-    } catch (error) {
-      console.error(
-        `[${record.userId}] Restore failed:`,
-        error.message
-      );
+        console.log(`Restoring WhatsApp session: ${user.userId}`);
+      } catch (error) {
+        console.error(
+          `Restore failed for ${user.userId}:`,
+          error.message
+        );
+      }
     }
+  } catch (error) {
+    console.error("Session restoration error:", error.message);
   }
 }
 
 module.exports = {
   startUserSession,
+  startPairingSession,
+  getPairingStatus,
   stopUserSession,
   getSession,
   getSessionStatus,
   getAllSessions,
   restoreSessions,
-  createUserId,
   getOwnerJid
 };
