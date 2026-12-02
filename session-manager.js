@@ -1,11 +1,9 @@
 "use strict";
-
 const baileys = require("@whiskeysockets/baileys");
 const makeWASocket = baileys.default;
 const DisconnectReason = baileys.DisconnectReason;
 const pino = require("pino");
 const crypto = require("crypto");
-
 const {
   useMongoAuthState,
   getMongoAuth,
@@ -15,34 +13,32 @@ const {
 } = require("./mongo-auth");
 const { sendWelcome } = require("./welcome");
 const { handleMessage } = require("./message-handler");
-
-// A sessions entry is one independent Baileys auth state and socket. Pairing attempts
-// always receive fresh IDs; the phone number is descriptive metadata, never a key.
+// Each session owns its own Baileys socket and MongoDB auth state.
+// Pairing attempts always receive a fresh internal wa_<uuid> ID.
+// Phone numbers are metadata only and are never used as session IDs.
 const sessions = new Map();
 const pairingRequests = new Map();
 const startLocks = new Map();
 const welcomeLocks = new Map();
 const logger = pino({ level: "silent" });
-
 const RECONNECT_DELAY = 5000;
 const REQUEST_RETENTION = 30 * 60 * 1000;
-
+const PAIRING_CODE_DELAY = Math.max(
+  0,
+  Number(process.env.PAIRING_CODE_DELAY || 3000)
+);
 function normalizeNumber(value) {
   return String(value || "").replace(/\D/g, "");
 }
-
 function getOwnerJid(sock) {
   return sock?.user?.id || null;
 }
-
 function getSession(userId) {
   return sessions.get(userId) || null;
 }
-
 function getSessionStatus(userId) {
   return getSession(userId)?.status || "offline";
 }
-
 function getAllSessions() {
   return [...sessions.values()].map(session => ({
     userId: session.userId,
@@ -51,43 +47,60 @@ function getAllSessions() {
     ownerJid: session.ownerJid
   }));
 }
-
 async function withStartLock(userId, operation) {
   const previous = startLocks.get(userId) || Promise.resolve();
   let release;
-  const current = new Promise(resolve => { release = resolve; });
+  const current = new Promise(resolve => {
+    release = resolve;
+  });
   startLocks.set(userId, current);
   await previous.catch(() => {});
   try {
     return await operation();
   } finally {
     release();
-    if (startLocks.get(userId) === current) startLocks.delete(userId);
+    if (startLocks.get(userId) === current) {
+      startLocks.delete(userId);
+    }
   }
 }
-
 function rememberPairingRequest(requestId, session) {
-  pairingRequests.set(requestId, { session, createdAt: Date.now(), finishedAt: null });
+  pairingRequests.set(requestId, {
+    session,
+    createdAt: Date.now(),
+    finishedAt: null
+  });
 }
-
 function finishPairingRequest(requestId) {
   const request = pairingRequests.get(requestId);
-  if (request && !request.finishedAt) request.finishedAt = Date.now();
+  if (request && !request.finishedAt) {
+    request.finishedAt = Date.now();
+  }
 }
-
 function cleanupPairingRequests() {
   const now = Date.now();
   for (const [requestId, request] of pairingRequests) {
-    if (request.finishedAt && now - request.finishedAt > REQUEST_RETENTION) pairingRequests.delete(requestId);
+    if (
+      request.finishedAt &&
+      now - request.finishedAt > REQUEST_RETENTION
+    ) {
+      pairingRequests.delete(requestId);
+    }
   }
 }
-
-async function closeSocket(session, reason = "SCANTY XMD session closed.") {
+async function closeSocket(
+  session,
+  reason = "SCANTY XMD session closed."
+) {
   if (!session || session.closed) return;
   session.closed = true;
   session.manualClose = true;
-  if (session.reconnectTimer) clearTimeout(session.reconnectTimer);
-  if (session.pairingTimer) clearTimeout(session.pairingTimer);
+  if (session.reconnectTimer) {
+    clearTimeout(session.reconnectTimer);
+  }
+  if (session.pairingTimer) {
+    clearTimeout(session.pairingTimer);
+  }
   session.reconnectTimer = null;
   session.pairingTimer = null;
   try {
@@ -96,51 +109,81 @@ async function closeSocket(session, reason = "SCANTY XMD session closed.") {
     console.error("Socket close error:", error.message);
   }
 }
-
 async function withWelcomeLock(accountNumber, operation) {
   const key = accountNumber || "unknown-account";
-  const previous = welcomeLocks.get(key) || Promise.resolve();
+  const previous =
+    welcomeLocks.get(key) || Promise.resolve();
   let release;
-  const current = new Promise(resolve => { release = resolve; });
+  const current = new Promise(resolve => {
+    release = resolve;
+  });
   welcomeLocks.set(key, current);
   await previous.catch(() => {});
   try {
     return await operation();
   } finally {
     release();
-    if (welcomeLocks.get(key) === current) welcomeLocks.delete(key);
+    if (welcomeLocks.get(key) === current) {
+      welcomeLocks.delete(key);
+    }
   }
 }
-
-async function sendFirstWelcome(session, sock, ownerJid, accountNumber) {
+async function sendFirstWelcome(
+  session,
+  sock,
+  ownerJid,
+  accountNumber
+) {
   return withWelcomeLock(accountNumber, async () => {
-    const alreadyWelcomed = await WhatsAppAuth.exists({ phoneNumber: accountNumber, welcomeSent: true });
+    const alreadyWelcomed = await WhatsAppAuth.exists({
+      phoneNumber: accountNumber,
+      welcomeSent: true
+    });
     if (alreadyWelcomed) {
       await markWelcomeSent(session.userId);
       return;
     }
     const savedAuth = await getMongoAuth(session.userId);
-    if (savedAuth?.welcomeSent) return;
-    if (await sendWelcome(sock, ownerJid)) await markWelcomeSent(session.userId);
+    if (savedAuth?.welcomeSent) {
+      return;
+    }
+    if (await sendWelcome(sock, ownerJid)) {
+      await markWelcomeSent(session.userId);
+    }
   });
 }
-
 async function registerConnectedOwner(session, sock) {
   const ownerJid = getOwnerJid(sock);
   if (!ownerJid) return;
-  const accountNumber = normalizeNumber(ownerJid.split("@")[0].split(":")[0]);
+  const accountNumber = normalizeNumber(
+    ownerJid
+      .split("@")[0]
+      .split(":")[0]
+  );
   session.ownerJid = ownerJid;
-  session.phoneNumber = accountNumber || session.phoneNumber;
-
-  // Keep the auth identity stable: each socket remains backed by its own auth document.
+  session.phoneNumber =
+    accountNumber || session.phoneNumber;
   const result = await WhatsAppAuth.updateOne(
     { userId: session.userId },
-    { $set: { ownerJid, phoneNumber: session.phoneNumber || null } }
+    {
+      $set: {
+        ownerJid,
+        phoneNumber: session.phoneNumber || null
+      }
+    }
   );
-  if (!result.matchedCount) throw new Error("WhatsApp auth record is unavailable.");
-  await sendFirstWelcome(session, sock, ownerJid, accountNumber);
+  if (!result.matchedCount) {
+    throw new Error(
+      "WhatsApp auth record is unavailable."
+    );
+  }
+  await sendFirstWelcome(
+    session,
+    sock,
+    ownerJid,
+    accountNumber
+  );
 }
-
 async function requestPairingCode(session, sock) {
   if (
     session.mode !== "code" ||
@@ -149,144 +192,319 @@ async function requestPairingCode(session, sock) {
     session.pairingCodeRequested ||
     session.closed ||
     session.sock !== sock
-  ) return;
-
-  // The QR update is Baileys' readiness signal for an unregistered socket,
-  // including when the customer chose phone-number pairing instead of scanning.
+  ) {
+    return;
+  }
   session.pairingCodeRequested = true;
   try {
-    const code = await sock.requestPairingCode(session.phoneNumber);
-    if (session.closed || session.sock !== sock) return;
-    session.code = String(code).replace(/(.{4})/g, "$1 ").trim();
+    /*
+     * Give the socket a short amount of time to establish
+     * its transport before requesting the pairing code.
+     *
+     * This is intentionally controlled by PAIRING_CODE_DELAY
+     * and does not create a customer-facing cooldown or limit.
+     */
+    if (PAIRING_CODE_DELAY > 0) {
+      await new Promise(resolve =>
+        setTimeout(resolve, PAIRING_CODE_DELAY)
+      );
+    }
+    if (
+      session.closed ||
+      session.sock !== sock ||
+      session.auth.state.creds.registered
+    ) {
+      return;
+    }
+    const code = await sock.requestPairingCode(
+      session.phoneNumber
+    );
+    if (
+      session.closed ||
+      session.sock !== sock
+    ) {
+      return;
+    }
+    session.code = String(code)
+      .replace(/(.{4})/g, "$1 ")
+      .trim();
     session.status = "code";
-    session.message = "Pairing code ready. Enter it in WhatsApp.";
+    session.message =
+      "Pairing code ready. Enter it in WhatsApp.";
+    console.log(
+      `Pairing code generated for ${session.phoneNumber}`
+    );
   } catch (error) {
-    if (session.closed || session.sock !== sock) return;
+    if (
+      session.closed ||
+      session.sock !== sock
+    ) {
+      return;
+    }
+    session.pairingCodeRequested = false;
     session.status = "failed";
-    session.message = "Could not generate pairing code. Please try again.";
+    session.message =
+      "Could not generate pairing code. Please try again.";
     finishPairingRequest(session.requestId);
-    // Do not tear down the socket here. Connection lifecycle/close handling owns
-    // reconnect and cleanup; this is a pairing request failure, not a logout.
-    console.error("Pairing code error:", error.message);
+    console.error(
+      "Pairing code error:",
+      error?.message || error
+    );
   }
 }
-
 function attachSocket(session) {
   const sock = makeWASocket({
     auth: session.auth.state,
     printQRInTerminal: false,
     logger,
-    browser: ["SCANTY XMD", "Chrome", "1.0.0"],
+    browser: [
+      "SCANTY XMD",
+      "Chrome",
+      "1.0.0"
+    ],
     markOnlineOnConnect: false,
     syncFullHistory: false
   });
   session.sock = sock;
   session.closed = false;
+  session.manualClose = false;
   session.opening = false;
   session.pairingCodeRequested = false;
-
-  sock.ev.on("creds.update", async () => {
-    if (session.sock !== sock || session.closed) return;
-    try {
-      await session.auth.saveCreds();
-    } catch (error) {
-      console.error("MongoDB credential save error:", error.message);
-    }
-  });
-
-  sock.ev.on("messages.upsert", async ({ messages }) => {
-    if (session.closed || session.sock !== sock || sessions.get(session.userId) !== session) return;
-    for (const message of messages || []) {
+  sock.ev.on(
+    "creds.update",
+    async () => {
+      if (
+        session.sock !== sock ||
+        session.closed
+      ) {
+        return;
+      }
       try {
-        await handleMessage(sock, message, session);
+        await session.auth.saveCreds();
       } catch (error) {
-        console.error("Message handler error:", error.message);
+        console.error(
+          "MongoDB credential save error:",
+          error.message
+        );
       }
     }
-  });
-
-  sock.ev.on("connection.update", update => {
-    void onConnectionUpdate(session, sock, update);
-  });
+  );
+  sock.ev.on(
+    "messages.upsert",
+    async ({ messages }) => {
+      if (
+        session.closed ||
+        session.sock !== sock ||
+        sessions.get(session.userId) !== session
+      ) {
+        return;
+      }
+      for (const message of messages || []) {
+        try {
+          await handleMessage(
+            sock,
+            message,
+            session
+          );
+        } catch (error) {
+          console.error(
+            "Message handler error:",
+            error.message
+          );
+        }
+      }
+    }
+  );
+  sock.ev.on(
+    "connection.update",
+    update => {
+      void onConnectionUpdate(
+        session,
+        sock,
+        update
+      );
+    }
+  );
 }
-
 function scheduleReconnect(session) {
-  if (session.reconnectTimer || session.manualClose) return;
+  if (
+    session.reconnectTimer ||
+    session.manualClose
+  ) {
+    return;
+  }
   session.status = "offline";
-  session.message = "Connection lost. Reconnecting...";
-  session.reconnectTimer = setTimeout(async () => {
-    session.reconnectTimer = null;
-    await withStartLock(session.userId, async () => {
-      if (session.manualClose || sessions.get(session.userId) !== session) return;
-      try {
-        const oldSocket = session.sock;
-        session.closed = true;
-        try { oldSocket?.end(new Error("Replacing disconnected socket.")); } catch {}
-        session.mode = session.auth.state.creds.registered ? "restore" : session.mode;
-        attachSocket(session);
-      } catch (error) {
-        session.status = "offline";
-        session.message = "Reconnect failed. Retrying...";
-        console.error("Reconnect error:", error.message);
-        scheduleReconnect(session);
-      }
-    });
-  }, RECONNECT_DELAY);
+  session.message =
+    "Connection lost. Reconnecting...";
+  session.reconnectTimer = setTimeout(
+    async () => {
+      session.reconnectTimer = null;
+      await withStartLock(
+        session.userId,
+        async () => {
+          if (
+            session.manualClose ||
+            sessions.get(session.userId) !== session
+          ) {
+            return;
+          }
+          try {
+            const oldSocket =
+              session.sock;
+            session.closed = true;
+            try {
+              oldSocket?.end(
+                new Error(
+                  "Replacing disconnected socket."
+                )
+              );
+            } catch {}
+            if (
+              session.auth.state.creds.registered
+            ) {
+              session.mode = "restore";
+            }
+            attachSocket(session);
+          } catch (error) {
+            session.status = "offline";
+            session.message =
+              "Reconnect failed. Retrying...";
+            console.error(
+              "Reconnect error:",
+              error.message
+            );
+            scheduleReconnect(session);
+          }
+        }
+      );
+    },
+    RECONNECT_DELAY
+  );
 }
-
-async function onConnectionUpdate(session, sock, update) {
-  if (session.closed || session.sock !== sock || sessions.get(session.userId) !== session) return;
-  const { connection, lastDisconnect, qr } = update;
-
-  if (qr && session.mode === "qr") {
+async function onConnectionUpdate(
+  session,
+  sock,
+  update
+) {
+  if (
+    session.closed ||
+    session.sock !== sock ||
+    sessions.get(session.userId) !== session
+  ) {
+    return;
+  }
+  const {
+    connection,
+    lastDisconnect,
+    qr
+  } = update;
+  /*
+   * QR pairing mode keeps the normal QR event.
+   * Phone-number pairing does NOT depend on this event.
+   */
+  if (
+    qr &&
+    session.mode === "qr"
+  ) {
     session.qr = qr;
     session.status = "qr";
-    session.message = "QR code ready. Scan using WhatsApp.";
+    session.message =
+      "QR code ready. Scan using WhatsApp.";
   }
-
-  // For pair-code mode, call requestPairingCode once on the same Baileys QR
-  // readiness update. An initial "connecting" event alone is too early and can
-  // leave the underlying transport closed when the pairing IQ is sent.
-  if (qr && session.mode === "code") {
-    await requestPairingCode(session, sock);
-  }
-
-  if (connection === "connecting" && session.status !== "qr" && session.status !== "code") {
+  /*
+   * For phone-number pairing, start the pairing-code
+   * request from the socket lifecycle instead of treating
+   * the QR payload as the readiness signal.
+   *
+   * A short delay is applied inside requestPairingCode()
+   * using PAIRING_CODE_DELAY.
+   */
+  if (
+    connection === "connecting" &&
+    session.mode === "code" &&
+    !session.pairingCodeRequested &&
+    !session.auth.state.creds.registered
+  ) {
     session.status = "connecting";
-    session.message = "Connecting to WhatsApp...";
+    session.message =
+      "Connecting to WhatsApp...";
+    void requestPairingCode(
+      session,
+      sock
+    );
   }
-
-  if (connection === "open" && !session.opening) {
+  if (
+    connection === "connecting" &&
+    session.status !== "qr" &&
+    session.status !== "code"
+  ) {
+    session.status = "connecting";
+    session.message =
+      "Connecting to WhatsApp...";
+  }
+  if (
+    connection === "open" &&
+    !session.opening
+  ) {
     session.opening = true;
     session.status = "connected";
-    session.message = "WhatsApp connected successfully.";
+    session.message =
+      "WhatsApp connected successfully.";
     session.qr = null;
     session.code = null;
-    if (session.pairingTimer) clearTimeout(session.pairingTimer);
+    if (session.pairingTimer) {
+      clearTimeout(
+        session.pairingTimer
+      );
+    }
     session.pairingTimer = null;
     try {
-      await registerConnectedOwner(session, sock);
+      await registerConnectedOwner(
+        session,
+        sock
+      );
     } catch (error) {
-      console.error("Connection setup error:", error.message);
+      console.error(
+        "Connection setup error:",
+        error.message
+      );
     } finally {
       session.opening = false;
-      finishPairingRequest(session.requestId);
+      finishPairingRequest(
+        session.requestId
+      );
     }
     return;
   }
-
-  if (connection !== "close" || session.manualClose) return;
-  if (lastDisconnect?.error?.output?.statusCode === DisconnectReason.loggedOut) {
+  if (
+    connection !== "close" ||
+    session.manualClose
+  ) {
+    return;
+  }
+  const statusCode =
+    lastDisconnect?.error?.output?.statusCode;
+  if (
+    statusCode === DisconnectReason.loggedOut
+  ) {
     session.status = "logged_out";
-    session.message = "WhatsApp account logged out.";
-    finishPairingRequest(session.requestId);
+    session.message =
+      "WhatsApp account logged out.";
+    finishPairingRequest(
+      session.requestId
+    );
     return;
   }
   scheduleReconnect(session);
 }
-
-async function createSession({ userId, phoneNumber = null, requestId = null, mode = "restore" }) {
-  const auth = await useMongoAuthState(userId);
+async function createSession({
+  userId,
+  phoneNumber = null,
+  requestId = null,
+  mode = "restore"
+}) {
+  const auth =
+    await useMongoAuthState(userId);
   const session = {
     userId,
     phoneNumber,
@@ -297,7 +515,8 @@ async function createSession({ userId, phoneNumber = null, requestId = null, mod
     status: "starting",
     code: null,
     qr: null,
-    message: "Starting WhatsApp connection...",
+    message:
+      "Starting WhatsApp connection...",
     ownerJid: null,
     closed: false,
     manualClose: false,
@@ -307,75 +526,192 @@ async function createSession({ userId, phoneNumber = null, requestId = null, mod
     welcomeInFlight: false,
     opening: false
   };
-  sessions.set(userId, session);
+  sessions.set(
+    userId,
+    session
+  );
   try {
     attachSocket(session);
     return session;
   } catch (error) {
     session.closed = true;
-    if (sessions.get(userId) === session) sessions.delete(userId);
+    if (
+      sessions.get(userId) === session
+    ) {
+      sessions.delete(userId);
+    }
     throw error;
   }
 }
-
-async function startUserSession(userId, phoneNumber = null) {
-  if (!userId) throw new Error("Internal session identifier is required.");
-  return withStartLock(userId, async () => {
-    const existing = sessions.get(userId);
-    if (existing && !existing.closed) return existing;
-    return createSession({ userId, phoneNumber, mode: "restore" });
-  });
-}
-
-async function startPairingSession({ requestId, mode, phoneNumber }) {
-  if (!requestId) throw new Error("Pairing request is missing.");
-  if (!["code", "qr"].includes(mode)) throw new Error("Invalid pairing mode.");
-  cleanupPairingRequests();
-
-  const number = normalizeNumber(phoneNumber);
-  if (mode === "code" && !/^\d{8,15}$/.test(number)) {
-    throw new Error("Enter a valid international phone number.");
+async function startUserSession(
+  userId,
+  phoneNumber = null
+) {
+  if (!userId) {
+    throw new Error(
+      "Internal session identifier is required."
+    );
   }
-
-  const userId = `wa_${crypto.randomUUID()}`;
-  const session = await withStartLock(userId, () => createSession({
+  return withStartLock(
     userId,
-    phoneNumber: mode === "code" ? number : null,
+    async () => {
+      const existing =
+        sessions.get(userId);
+      if (
+        existing &&
+        !existing.closed
+      ) {
+        return existing;
+      }
+      return createSession({
+        userId,
+        phoneNumber,
+        mode: "restore"
+      });
+    }
+  );
+}
+async function startPairingSession({
+  requestId,
+  mode,
+  phoneNumber
+}) {
+  if (!requestId) {
+    throw new Error(
+      "Pairing request is missing."
+    );
+  }
+  if (
+    !["code", "qr"].includes(mode)
+  ) {
+    throw new Error(
+      "Invalid pairing mode."
+    );
+  }
+  cleanupPairingRequests();
+  const number =
+    normalizeNumber(phoneNumber);
+  if (
+    mode === "code" &&
+    !/^\d{8,15}$/.test(number)
+  ) {
+    throw new Error(
+      "Enter a valid international phone number."
+    );
+  }
+  /*
+   * Every pairing request gets a fresh internal ID.
+   * The phone number is never used as the session key.
+   */
+  const userId =
+    `wa_${crypto.randomUUID()}`;
+  const session =
+    await withStartLock(
+      userId,
+      () =>
+        createSession({
+          userId,
+          phoneNumber:
+            mode === "code"
+              ? number
+              : null,
+          requestId,
+          mode
+        })
+    );
+  rememberPairingRequest(
     requestId,
-    mode
-  }));
-  rememberPairingRequest(requestId, session);
-  return { status: session.status, message: session.message };
+    session
+  );
+  return {
+    status:
+      session.status,
+    message:
+      session.message
+  };
 }
-
-async function getPairingStatus(requestId) {
-  const request = pairingRequests.get(requestId);
-  const session = request?.session;
-  if (!session) return { status: "failed", message: "Pairing request not found. Please start again." };
-  if (["connected", "failed", "logged_out"].includes(session.status)) finishPairingRequest(requestId);
-  return { status: session.status, code: session.code, qr: session.qr, message: session.message };
+async function getPairingStatus(
+  requestId
+) {
+  const request =
+    pairingRequests.get(
+      requestId
+    );
+  const session =
+    request?.session;
+  if (!session) {
+    return {
+      status: "failed",
+      message:
+        "Pairing request not found. Please start again."
+    };
+  }
+  if (
+    [
+      "connected",
+      "failed",
+      "logged_out"
+    ].includes(session.status)
+  ) {
+    finishPairingRequest(
+      requestId
+    );
+  }
+  return {
+    status:
+      session.status,
+    code:
+      session.code,
+    qr:
+      session.qr,
+    message:
+      session.message
+  };
 }
-
-async function stopUserSession(userId) {
-  const session = sessions.get(userId);
-  if (!session) return false;
-  await closeSocket(session, "SCANTY XMD is shutting down.");
-  if (sessions.get(userId) === session) sessions.delete(userId);
+async function stopUserSession(
+  userId
+) {
+  const session =
+    sessions.get(userId);
+  if (!session) {
+    return false;
+  }
+  await closeSocket(
+    session,
+    "SCANTY XMD is shutting down."
+  );
+  if (
+    sessions.get(userId) === session
+  ) {
+    sessions.delete(userId);
+  }
   return true;
 }
-
 async function restoreSessions() {
-  const records = await listMongoUsers();
-  for (const record of records || []) {
-    if (!record.userId || !record.creds?.registered) continue;
+  const records =
+    await listMongoUsers();
+  for (
+    const record of records || []
+  ) {
+    if (
+      !record.userId ||
+      !record.creds?.registered
+    ) {
+      continue;
+    }
     try {
-      await startUserSession(record.userId, record.phoneNumber || null);
+      await startUserSession(
+        record.userId,
+        record.phoneNumber || null
+      );
     } catch (error) {
-      console.error("Restore failed for a WhatsApp session:", error.message);
+      console.error(
+        "Restore failed for a WhatsApp session:",
+        error.message
+      );
     }
   }
 }
-
 module.exports = {
   startUserSession,
   startPairingSession,
