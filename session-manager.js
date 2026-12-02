@@ -1183,6 +1183,9 @@ module.exports = {
 
   restoreAllSessions,
 
+  // Compatibility name used by index.js
+  restoreSessions: restoreAllSessions,
+
   getSession,
 
   getSessionStatus,
