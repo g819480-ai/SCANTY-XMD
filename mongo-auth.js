@@ -1,4 +1,3 @@
-// mongo-auth.js
 
 const mongoose = require("mongoose");
 const {
@@ -16,15 +15,31 @@ const authSchema = new mongoose.Schema(
       unique: true,
       index: true
     },
-
+    phoneNumber: {
+      type: String,
+      default: null
+    },
+    ownerJid: {
+      type: String,
+      default: null
+    },
     creds: {
       type: mongoose.Schema.Types.Mixed,
       required: true
     },
-
     keys: {
-      type: mongoose.Schema.Types.Mixed,
-      default: {}
+      type: [
+        {
+          type: String,
+          id: String,
+          value: mongoose.Schema.Types.Mixed
+        }
+      ],
+      default: []
+    },
+    welcomeSent: {
+      type: Boolean,
+      default: false
     }
   },
   {
@@ -41,119 +56,132 @@ const logger = P({
   level: process.env.LOG_LEVEL || "silent"
 });
 
-function serialize(data) {
+function encode(value) {
   return JSON.parse(
-    JSON.stringify(data, BufferJSON.replacer)
+    JSON.stringify(value, BufferJSON.replacer)
   );
 }
 
-function deserialize(data) {
+function decode(value) {
   return JSON.parse(
-    JSON.stringify(data),
+    JSON.stringify(value),
     BufferJSON.reviver
   );
 }
 
 async function useMongoAuthState(userId) {
-  let record = await WhatsAppAuth.findOne({ userId }).lean();
-
-  if (!record) {
-    record = {
-      userId,
-      creds: serialize(initAuthCreds()),
-      keys: {}
-    };
-
-    await WhatsAppAuth.create(record);
+  if (!userId) {
+    throw new Error("A userId is required for MongoDB auth");
   }
 
-  let creds = deserialize(record.creds || serialize(initAuthCreds()));
-  let keys = deserialize(record.keys || {});
+  let record = await WhatsAppAuth.findOne({ userId });
 
-  const saveCreds = async () => {
-    await WhatsAppAuth.updateOne(
-      { userId },
-      {
-        $set: {
-          creds: serialize(creds),
-          keys: serialize(keys)
-        }
-      },
-      {
-        upsert: true
-      }
+  if (!record) {
+    record = await WhatsAppAuth.create({
+      userId,
+      creds: encode(initAuthCreds()),
+      keys: [],
+      welcomeSent: false
+    });
+  }
+
+  const creds = decode(record.creds);
+  const keyMap = new Map();
+
+  for (const item of record.keys || []) {
+    keyMap.set(
+      `${item.type}:${item.id}`,
+      decode(item.value)
     );
-  };
+  }
 
-  const state = {
-    creds,
+  let saveQueue = Promise.resolve();
 
-    keys: makeCacheableSignalKeyStore(
-      {
-        get: async (type, ids) => {
-          const result = {};
+  async function persist() {
+    const keys = [];
 
-          for (const id of ids) {
-            const value =
-              keys?.[type]?.[id];
+    for (const [compoundKey, value] of keyMap.entries()) {
+      const separator = compoundKey.indexOf(":");
+      const type = compoundKey.slice(0, separator);
+      const id = compoundKey.slice(separator + 1);
 
-            if (value !== undefined && value !== null) {
-              result[id] = value;
-            }
-          }
+      keys.push({
+        type,
+        id,
+        value: encode(value)
+      });
+    }
 
-          return result;
-        },
+    const update = {
+      creds: encode(creds),
+      keys
+    };
 
-        set: async (data) => {
-          for (const type of Object.keys(data)) {
-            if (!keys[type]) {
-              keys[type] = {};
-            }
+    saveQueue = saveQueue.then(() =>
+      WhatsAppAuth.updateOne(
+        { userId },
+        { $set: update },
+        { upsert: true }
+      )
+    );
 
-            for (const id of Object.keys(data[type])) {
-              const value = data[type][id];
+    return saveQueue;
+  }
 
-              if (value === null || value === undefined) {
-                delete keys[type][id];
-              } else {
-                keys[type][id] = value;
-              }
-            }
-          }
+  const keyStore = {
+    get: async (type, ids) => {
+      const result = {};
 
-          await saveCreds();
+      for (const id of ids) {
+        const key = `${type}:${id}`;
+
+        if (keyMap.has(key)) {
+          result[id] = keyMap.get(key);
         }
-      },
-      logger
-    )
+      }
+
+      return result;
+    },
+
+    set: async (data) => {
+      for (const type of Object.keys(data)) {
+        for (const id of Object.keys(data[type])) {
+          const value = data[type][id];
+          const key = `${type}:${id}`;
+
+          if (value === null || value === undefined) {
+            keyMap.delete(key);
+          } else {
+            keyMap.set(key, value);
+          }
+        }
+      }
+
+      await persist();
+    }
   };
 
   return {
-    state,
-    saveCreds
+    state: {
+      creds,
+      keys: makeCacheableSignalKeyStore(keyStore, logger)
+    },
+    saveCreds: persist
   };
 }
 
 async function deleteMongoAuth(userId) {
-  await WhatsAppAuth.deleteOne({
-    userId
-  });
+  return WhatsAppAuth.deleteOne({ userId });
 }
 
 async function hasMongoAuth(userId) {
-  const record = await WhatsAppAuth.findOne(
-    { userId },
-    { _id: 1 }
-  ).lean();
-
-  return !!record;
+  return Boolean(
+    await WhatsAppAuth.exists({ userId })
+  );
 }
 
 async function getMongoAuth(userId) {
-  return WhatsAppAuth.findOne({
-    userId
-  }).lean();
+  return WhatsAppAuth.findOne({ userId }).lean();
 }
 
 async function listMongoUsers() {
@@ -161,11 +189,21 @@ async function listMongoUsers() {
     {},
     {
       userId: 1,
+      phoneNumber: 1,
+      ownerJid: 1,
       "creds.registered": 1,
+      welcomeSent: 1,
       createdAt: 1,
       updatedAt: 1
     }
   ).lean();
+}
+
+async function markWelcomeSent(userId) {
+  return WhatsAppAuth.updateOne(
+    { userId },
+    { $set: { welcomeSent: true } }
+  );
 }
 
 module.exports = {
@@ -174,5 +212,6 @@ module.exports = {
   hasMongoAuth,
   getMongoAuth,
   listMongoUsers,
+  markWelcomeSent,
   WhatsAppAuth
 };
