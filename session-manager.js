@@ -11,7 +11,6 @@ const fetchLatestWaWebVersion =
   baileys.fetchLatestWaWebVersion;
 
 const pino = require("pino");
-const crypto = require("crypto");
 
 const {
   useMongoAuthState,
@@ -24,7 +23,7 @@ const { sendWelcome } = require("./welcome");
 const { handleMessage } = require("./message-handler");
 
 const logger = pino({
-  level: "silent"
+  level: process.env.LOG_LEVEL || "silent"
 });
 
 const sessions = new Map();
@@ -36,9 +35,7 @@ const sessions = new Map();
 */
 
 function formatPairingCode(code) {
-  if (!code) {
-    return null;
-  }
+  if (!code) return null;
 
   const clean = String(code)
     .replace(/[^A-Za-z0-9]/g, "")
@@ -47,8 +44,7 @@ function formatPairingCode(code) {
   return (
     clean
       .match(/.{1,4}/g)
-      ?.join(" ") ||
-    clean
+      ?.join(" ") || clean
   );
 }
 
@@ -67,11 +63,11 @@ function getSession(requestId) {
 
 /*
 |--------------------------------------------------------------------------
-| Safe public status
+| Public status
 |--------------------------------------------------------------------------
 |
-| Never return the Baileys socket, auth state,
-| timers or other circular objects.
+| IMPORTANT:
+| Never expose the Baileys socket/auth/timers through Express.
 |
 */
 
@@ -84,104 +80,86 @@ function publicSessionStatus(session) {
   }
 
   return {
-    requestId:
-      session.requestId,
-
-    mode:
-      session.mode,
-
-    status:
-      session.status,
-
-    phoneNumber:
-      session.phoneNumber ||
-      null,
-
-    pairingCode:
-      session.pairingCode ||
-      null,
-
-    qr:
-      session.qr ||
-      null,
-
-    connected:
-      Boolean(
-        session.connected
-      ),
-
-    error:
-      session.error ||
-      null,
-
-    createdAt:
-      session.createdAt
+    requestId: session.requestId,
+    userId: session.userId || session.requestId,
+    mode: session.mode,
+    status: session.status,
+    phoneNumber: session.phoneNumber || null,
+    pairingCode: session.pairingCode || null,
+    qr: session.qr || null,
+    connected: Boolean(session.connected),
+    error: session.error || null,
+    createdAt: session.createdAt
   };
 }
 
 /*
 |--------------------------------------------------------------------------
-| Auto-view WhatsApp Status
+| Automatic WhatsApp status viewing
 |--------------------------------------------------------------------------
 |
-| View status automatically.
+| Status is viewed.
 |
-| NO status reaction.
+| NO status reactions.
 | NO status posting.
 | NO status uploading.
 |
 */
 
-async function autoViewStatus(
-  sock,
-  message
-) {
+async function autoViewStatus(sock, message) {
   try {
-    if (!message?.key) {
-      return;
+    const key = message?.key;
+
+    if (!key) {
+      return false;
     }
 
     if (
-      message.key.remoteJid !==
-      "status@broadcast"
+      key.remoteJid !== "status@broadcast"
     ) {
-      return;
+      return false;
     }
 
-    if (!message.key.id) {
-      return;
+    if (!key.id) {
+      return false;
     }
 
     await sock.readMessages([
-      message.key
+      {
+        remoteJid: "status@broadcast",
+        id: key.id,
+        participant: key.participant || undefined,
+        fromMe: false
+      }
     ]);
 
     console.log(
-      `SCANTY XMD auto-viewed status: ${message.key.id}`
+      `SCANTY XMD auto-viewed WhatsApp status: ${key.id}`
     );
 
+    return true;
   } catch (error) {
     console.error(
-      "Auto-view status error:",
-      error?.message ||
-        error
+      "SCANTY XMD auto-view status error:",
+      error?.message || error
     );
+
+    return false;
   }
 }
 
 /*
 |--------------------------------------------------------------------------
-| Get LIVE WhatsApp Web version
+| Current WhatsApp Web version
 |--------------------------------------------------------------------------
 */
 
 async function getWhatsAppVersion() {
   if (
-    typeof fetchLatestWaWebVersion !==
-    "function"
+    typeof fetchLatestWaWebVersion !== "function"
   ) {
     throw new Error(
-      "fetchLatestWaWebVersion is not available in this Baileys version."
+      "fetchLatestWaWebVersion is unavailable in this Baileys version."
     );
   }
 
@@ -191,9 +169,7 @@ async function getWhatsAppVersion() {
 
     if (
       !result ||
-      !Array.isArray(
-        result.version
-      ) ||
+      !Array.isArray(result.version) ||
       result.version.length !== 3
     ) {
       throw new Error(
@@ -206,19 +182,12 @@ async function getWhatsAppVersion() {
     );
 
     return result.version;
-
   } catch (error) {
     console.error(
-      "SCANTY XMD could not obtain live WhatsApp Web version:",
-      error?.message ||
-        error
+      "SCANTY XMD WhatsApp Web version lookup failed:",
+      error?.message || error
     );
 
-    /*
-     * Do NOT silently use an old hardcoded version.
-     * A stale WA version is one known cause of 405
-     * device-linking rejection.
-     */
     throw new Error(
       "Could not obtain the current WhatsApp Web version."
     );
@@ -227,31 +196,20 @@ async function getWhatsAppVersion() {
 
 /*
 |--------------------------------------------------------------------------
-| Request pairing code
+| Pairing code
 |--------------------------------------------------------------------------
 */
 
-async function requestPairingCode(
-  session
-) {
-  if (!session) {
-    return;
-  }
+async function requestPairingCode(session) {
+  if (!session) return;
 
-  if (
-    session.mode !==
-    "code"
-  ) {
+  if (session.mode !== "code") {
     return;
   }
 
   if (!session.phoneNumber) {
-    session.status =
-      "failed";
-
-    session.error =
-      "Phone number is required.";
-
+    session.status = "failed";
+    session.error = "Phone number is required.";
     return;
   }
 
@@ -270,17 +228,12 @@ async function requestPairingCode(
     return;
   }
 
-  session.pairingRequested =
-    true;
+  session.pairingRequested = true;
 
   try {
     const phoneNumber =
-      String(
-        session.phoneNumber
-      ).replace(
-        /\D/g,
-        ""
-      );
+      String(session.phoneNumber)
+        .replace(/\D/g, "");
 
     if (!phoneNumber) {
       throw new Error(
@@ -291,20 +244,19 @@ async function requestPairingCode(
     session.phoneNumber =
       phoneNumber;
 
+    const delay = Math.max(
+      0,
+      Number(
+        process.env.PAIRING_CODE_DELAY || 3000
+      )
+    );
+
     console.log(
       `Requesting WhatsApp pairing code for ${phoneNumber}`
     );
 
-    /*
-     * Give the WhatsApp socket a moment
-     * to finish initialization.
-     */
-    await new Promise(
-      resolve =>
-        setTimeout(
-          resolve,
-          3000
-        )
+    await new Promise(resolve =>
+      setTimeout(resolve, delay)
     );
 
     if (
@@ -312,9 +264,7 @@ async function requestPairingCode(
       !session.sock ||
       session.connected
     ) {
-      session.pairingRequested =
-        false;
-
+      session.pairingRequested = false;
       return;
     }
 
@@ -330,47 +280,26 @@ async function requestPairingCode(
     }
 
     session.pairingCode =
-      formatPairingCode(
-        code
-      );
+      formatPairingCode(code);
 
-    session.status =
-      "code";
-
-    session.error =
-      null;
+    session.status = "code";
+    session.error = null;
 
     console.log(
       `SCANTY XMD pairing code for ${phoneNumber}: ${session.pairingCode}`
     );
-
   } catch (error) {
-
-    session.pairingRequested =
-      false;
-
-    const statusCode =
-      error?.output?.statusCode ||
-      error?.statusCode ||
-      error?.data?.reason ||
-      null;
-
-    console.error(
-      `Pairing code error${
-        statusCode
-          ? ` (${statusCode})`
-          : ""
-      }:`,
-      error?.message ||
-        error
-    );
-
-    session.status =
-      "failed";
+    session.pairingRequested = false;
+    session.status = "failed";
 
     session.error =
       error?.message ||
       "Could not generate pairing code.";
+
+    console.error(
+      "SCANTY XMD pairing code error:",
+      error?.message || error
+    );
   }
 }
 
@@ -380,9 +309,7 @@ async function requestPairingCode(
 |--------------------------------------------------------------------------
 */
 
-async function createSocket(
-  session
-) {
+async function createSocket(session) {
   if (!session) {
     throw new Error(
       "Session is required."
@@ -391,80 +318,58 @@ async function createSocket(
 
   const auth =
     await useMongoAuthState(
-      session.requestId
+      session.userId || session.requestId
     );
 
-  session.auth =
-    auth;
+  session.auth = auth;
 
-  /*
-   * IMPORTANT:
-   * Resolve the current WhatsApp Web
-   * version directly from WhatsApp.
-   */
   const waVersion =
     await getWhatsAppVersion();
 
   /*
-   * IMPORTANT FOR PAIRING:
-   *
-   * Use a logical Chrome browser identity.
-   * Do not use:
-   *
-   * ["Mac OS", "Chrome", "1.0.0"]
-   *
-   * for pairing.
+   * Use Baileys' official browser helper.
    */
   const browser =
-    Browsers.macOS(
-      "Chrome"
-    );
-
-  const socketOptions = {
-    auth: {
-      creds:
-        auth.state.creds,
-
-      keys:
-        makeCacheableSignalKeyStore(
-          auth.state.keys,
-          logger
-        )
-    },
-
-    version:
-      waVersion,
-
-    browser,
-
-    logger,
-
-    printQRInTerminal:
-      false,
-
-    markOnlineOnConnect:
-      false,
-
-    generateHighQualityLinkPreview:
-      false,
-
-    syncFullHistory:
-      false,
-
-    connectTimeoutMs:
-      60000,
-
-    defaultQueryTimeoutMs:
-      60000,
-
-    keepAliveIntervalMs:
-      25000
-  };
+    Browsers.macOS("Chrome");
 
   const sock =
-    makeWASocket(
-      socketOptions
-    );
+    makeWASocket({
+      auth: {
+        creds:
+          auth.state.creds,
+
+        keys:
+          auth.state.keys
+      },
+
+      version:
+        waVersion,
+
+      browser,
+
+      logger,
+
+      printQRInTerminal:
+        false,
+
+      markOnlineOnConnect:
+        false,
+
+      generateHighQualityLinkPreview:
+        false,
+
+      syncFullHistory:
+        false,
+
+      connectTimeoutMs:
+        60000,
+
+      defaultQueryTimeoutMs:
+        60000,
+
+      keepAliveIntervalMs:
+        25000
+    });
 
   session.sock =
     sock;
@@ -479,26 +384,22 @@ async function createSocket(
     false;
 
   /*
-   |--------------------------------------------------------------------------
-   | Save Mongo credentials
-   |--------------------------------------------------------------------------
+   * Save credentials and Signal keys
+   * into MongoDB.
    */
 
   if (
-    typeof auth.saveCreds ===
-    "function"
+    typeof auth.saveCreds === "function"
   ) {
     sock.ev.on(
       "creds.update",
       async () => {
         try {
           await auth.saveCreds();
-
         } catch (error) {
           console.error(
             "Mongo credentials save error:",
-            error?.message ||
-              error
+            error?.message || error
           );
         }
       }
@@ -507,7 +408,7 @@ async function createSocket(
 
   /*
    |--------------------------------------------------------------------------
-   | Incoming messages
+   | Messages
    |--------------------------------------------------------------------------
    */
 
@@ -516,34 +417,50 @@ async function createSocket(
     async ({
       messages
     }) => {
-
       for (
         const message of
-          messages ||
-          []
+          messages || []
       ) {
-
         try {
+          /*
+           * Status messages are handled separately.
+           * They must NOT enter handleMessage().
+           */
 
-          await autoViewStatus(
-            sock,
-            message
-          );
+          if (
+            message?.key?.remoteJid ===
+            "status@broadcast"
+          ) {
+            await autoViewStatus(
+              sock,
+              message
+            );
+
+            continue;
+          }
+
+          /*
+           * Ignore newsletters completely.
+           */
+
+          if (
+            message?.key?.remoteJid?.endsWith(
+              "@newsletter"
+            )
+          ) {
+            continue;
+          }
 
           await handleMessage(
             sock,
             message,
             session
           );
-
         } catch (error) {
-
           console.error(
-            `Message handler error for ${session.requestId}:`,
-            error?.message ||
-              error
+            `SCANTY XMD message handler error for ${session.requestId}:`,
+            error?.message || error
           );
-
         }
       }
     }
@@ -551,14 +468,13 @@ async function createSocket(
 
   /*
    |--------------------------------------------------------------------------
-   | Connection events
+   | Connection updates
    |--------------------------------------------------------------------------
    */
 
   sock.ev.on(
     "connection.update",
     async update => {
-
       const {
         connection,
         lastDisconnect,
@@ -566,23 +482,16 @@ async function createSocket(
       } = update;
 
       /*
-       * QR received
+       * QR
        */
 
       if (
         qr &&
-        session.mode ===
-          "qr"
+        session.mode === "qr"
       ) {
-
-        session.qr =
-          qr;
-
-        session.status =
-          "qr";
-
-        session.error =
-          null;
+        session.qr = qr;
+        session.status = "qr";
+        session.error = null;
 
         console.log(
           `SCANTY XMD QR code ready for ${session.requestId}`
@@ -590,46 +499,41 @@ async function createSocket(
       }
 
       /*
-       * Pairing mode
+       * Pairing code
        */
 
       if (
-        connection ===
-          "connecting" &&
-        session.mode ===
-          "code" &&
+        connection === "connecting" &&
+        session.mode === "code" &&
         !session.pairingRequested &&
         !session.pairingCode &&
         !session.closed
       ) {
-
         void requestPairingCode(
           session
         );
       }
 
       /*
-       * Successfully connected
+       * Connected
        */
 
       if (
-        connection ===
-          "open"
+        connection === "open"
       ) {
+        session.connected = true;
+        session.closed = false;
+        session.status = "connected";
+        session.error = null;
+        session.qr = null;
 
-        session.connected =
-          true;
+        /*
+         * Save the actual WhatsApp account JID.
+         */
 
-        session.closed =
-          false;
-
-        session.status =
-          "connected";
-
-        session.error =
-          null;
-
-        session.qr =
+        session.ownerJid =
+          sock.user?.id ||
+          session.ownerJid ||
           null;
 
         console.log(
@@ -637,73 +541,58 @@ async function createSocket(
         );
 
         try {
-
-          if (
-            typeof auth.saveCreds ===
-            "function"
-          ) {
-            await auth.saveCreds();
-          }
-
+          await auth.saveCreds();
         } catch (error) {
-
           console.error(
             "Final Mongo credentials save error:",
-            error?.message ||
-              error
+            error?.message || error
           );
-
         }
 
         /*
-         * Send welcome only once.
+         * Welcome only once.
          */
 
         try {
-
           const authRecord =
             await getMongoAuth(
+              session.userId ||
               session.requestId
             );
 
           if (
             authRecord &&
-            !authRecord.welcomeSent
+            !authRecord.welcomeSent &&
+            session.ownerJid
           ) {
+            const sent =
+              await sendWelcome(
+                sock,
+                session.ownerJid
+              );
 
-            await sendWelcome(
-              sock,
-              session
-            );
-
-            await markWelcomeSent(
-              session.requestId
-            );
-
-            console.log(
-              `SCANTY XMD welcome message sent: ${session.requestId}`
-            );
+            if (sent) {
+              await markWelcomeSent(
+                session.userId ||
+                session.requestId
+              );
+            }
           }
-
         } catch (error) {
-
           console.error(
             "Welcome message error:",
-            error?.message ||
-              error
+            error?.message || error
           );
         }
       }
 
       /*
-       * Connection closed
+       * Closed
        */
 
       if (
-        connection ===
-          "close"
+        connection === "close"
       ) {
-
         session.connected =
           false;
 
@@ -720,43 +609,30 @@ async function createSocket(
         );
 
         /*
-         * Logged out
+         * Logged out.
          */
 
         if (
-          statusCode ===
-            DisconnectReason.loggedOut ||
-          Number(
-            statusCode
-          ) === 401
+          Number(statusCode) ===
+            Number(DisconnectReason.loggedOut) ||
+          Number(statusCode) === 401
         ) {
-
           session.status =
             "logged_out";
 
           session.error =
             "WhatsApp logged out.";
 
-          console.log(
-            `SCANTY XMD session logged out: ${session.requestId}`
-          );
-
           return;
         }
 
         /*
-         * 405
-         *
-         * Do not reconnect endlessly.
-         * The pairing attempt has failed.
+         * 405.
          */
 
         if (
-          Number(
-            statusCode
-          ) === 405
+          Number(statusCode) === 405
         ) {
-
           session.status =
             "failed";
 
@@ -774,28 +650,20 @@ async function createSocket(
         }
 
         /*
-         * New pairing sessions should not
-         * enter an endless reconnect loop.
+         * Fresh pairing sessions do not
+         * reconnect endlessly.
          */
 
         if (
-          session.mode ===
-            "code" ||
-          session.mode ===
-            "qr"
+          session.mode === "code" ||
+          session.mode === "qr"
         ) {
-
           session.status =
             "failed";
 
           session.error =
-            lastDisconnect
-              ?.error
-              ?.message ||
-            `WhatsApp connection closed (${
-              statusCode ||
-              "unknown"
-            })`;
+            lastDisconnect?.error?.message ||
+            `WhatsApp connection closed (${statusCode || "unknown"})`;
 
           return;
         }
@@ -806,13 +674,9 @@ async function createSocket(
          */
 
         if (
-          session.mode ===
-            "registered" &&
-          session.auth?.state
-            ?.creds
-            ?.registered
+          session.mode === "registered" &&
+          session.auth?.state?.creds?.registered
         ) {
-
           session.status =
             "reconnecting";
 
@@ -822,9 +686,7 @@ async function createSocket(
 
           setTimeout(
             async () => {
-
               try {
-
                 if (
                   session.connected
                 ) {
@@ -837,9 +699,7 @@ async function createSocket(
                 await createSocket(
                   session
                 );
-
               } catch (error) {
-
                 session.status =
                   "failed";
 
@@ -849,11 +709,9 @@ async function createSocket(
 
                 console.error(
                   `Reconnect failed for ${session.requestId}:`,
-                  error?.message ||
-                    error
+                  error?.message || error
                 );
               }
-
             },
             5000
           );
@@ -865,43 +723,31 @@ async function createSocket(
           "failed";
 
         session.error =
-          lastDisconnect
-            ?.error
-            ?.message ||
-          `WhatsApp connection closed (${
-            statusCode ||
-            "unknown"
-          })`;
+          lastDisconnect?.error?.message ||
+          `WhatsApp connection closed (${statusCode || "unknown"})`;
       }
     }
   );
 
   /*
-   |--------------------------------------------------------------------------
-   | Pairing-code fallback trigger
-   |--------------------------------------------------------------------------
+   * Pairing fallback.
    */
 
   if (
-    session.mode ===
-      "code"
+    session.mode === "code"
   ) {
-
     setTimeout(
       () => {
-
         if (
           !session.pairingRequested &&
           !session.pairingCode &&
           !session.closed &&
           !session.connected
         ) {
-
           void requestPairingCode(
             session
           );
         }
-
       },
       3500
     );
@@ -921,7 +767,6 @@ async function startPairingSession({
   mode,
   phoneNumber
 }) {
-
   if (!requestId) {
     throw new Error(
       "requestId is required."
@@ -947,20 +792,24 @@ async function startPairingSession({
   }
 
   const session = {
-
     requestId,
+
+    /*
+     * Keep one stable MongoDB identity.
+     */
+    userId:
+      requestId,
 
     mode,
 
     phoneNumber:
       mode === "code"
-        ? String(
-            phoneNumber
-          ).replace(
-            /\D/g,
-            ""
-          )
+        ? String(phoneNumber)
+            .replace(/\D/g, "")
         : null,
+
+    ownerJid:
+      null,
 
     status:
       "starting",
@@ -999,7 +848,6 @@ async function startPairingSession({
   );
 
   try {
-
     await createSocket(
       session
     );
@@ -1007,9 +855,7 @@ async function startPairingSession({
     return publicSessionStatus(
       session
     );
-
   } catch (error) {
-
     session.status =
       "failed";
 
@@ -1019,8 +865,7 @@ async function startPairingSession({
 
     console.error(
       `Failed to start pairing session ${requestId}:`,
-      error?.message ||
-        error
+      error?.message || error
     );
 
     return publicSessionStatus(
@@ -1031,20 +876,15 @@ async function startPairingSession({
 
 /*
 |--------------------------------------------------------------------------
-| Get pairing status
+| Pairing status
 |--------------------------------------------------------------------------
 */
 
 function getPairingStatus(
   requestId
 ) {
-  const session =
-    getSession(
-      requestId
-    );
-
   return publicSessionStatus(
-    session
+    getSession(requestId)
   );
 }
 
@@ -1055,9 +895,7 @@ function getPairingStatus(
 */
 
 async function restoreSessions() {
-
   try {
-
     const users =
       await listMongoUsers();
 
@@ -1069,9 +907,7 @@ async function restoreSessions() {
       const user of
         users
     ) {
-
       try {
-
         const requestId =
           user.userId;
 
@@ -1087,17 +923,10 @@ async function restoreSessions() {
           continue;
         }
 
-        /*
-         * Do not restore explicitly
-         * unregistered records.
-         */
-
         if (
           user?.creds &&
-          user.creds.registered ===
-            false
+          user.creds.registered === false
         ) {
-
           console.log(
             `SCANTY XMD skipping unregistered session: ${requestId}`
           );
@@ -1106,14 +935,20 @@ async function restoreSessions() {
         }
 
         const session = {
-
           requestId,
+
+          userId:
+            requestId,
 
           mode:
             "registered",
 
           phoneNumber:
             user.phoneNumber ||
+            null,
+
+          ownerJid:
+            user.ownerJid ||
             null,
 
           status:
@@ -1153,7 +988,6 @@ async function restoreSessions() {
         );
 
         try {
-
           await createSocket(
             session
           );
@@ -1161,9 +995,7 @@ async function restoreSessions() {
           console.log(
             `SCANTY XMD restored session: ${requestId}`
           );
-
         } catch (error) {
-
           session.status =
             "failed";
 
@@ -1173,42 +1005,33 @@ async function restoreSessions() {
 
           console.error(
             `Failed to restore session ${requestId}:`,
-            error?.message ||
-              error
+            error?.message || error
           );
         }
-
       } catch (error) {
-
         console.error(
           "MongoDB session restore error:",
-          error?.message ||
-            error
+          error?.message || error
         );
-
       }
     }
-
   } catch (error) {
-
     console.error(
       "SCANTY XMD session restore error:",
-      error?.message ||
-        error
+      error?.message || error
     );
   }
 }
 
 /*
 |--------------------------------------------------------------------------
-| Remove pairing session from memory
+| Remove in-memory pairing session
 |--------------------------------------------------------------------------
 */
 
 function removePairingSession(
   requestId
 ) {
-
   const session =
     sessions.get(
       requestId
@@ -1219,22 +1042,17 @@ function removePairingSession(
   }
 
   try {
-
-    if (
-      session.sock
-    ) {
+    if (session.sock) {
+      session.closed =
+        true;
 
       session.sock.end(
         new Error(
           "Pairing session removed."
         )
       );
-
     }
-
-  } catch {
-    // Ignore socket close errors.
-  }
+  } catch {}
 
   sessions.delete(
     requestId
@@ -1245,12 +1063,11 @@ function removePairingSession(
 
 /*
 |--------------------------------------------------------------------------
-| Get all public sessions
+| Public sessions
 |--------------------------------------------------------------------------
 */
 
 function getSessions() {
-
   return Array
     .from(
       sessions.values()
@@ -1262,27 +1079,72 @@ function getSessions() {
 
 /*
 |--------------------------------------------------------------------------
+| Internal sessions
+|--------------------------------------------------------------------------
+*/
+
+function getAllSessions() {
+  return Array.from(
+    sessions.values()
+  );
+}
+
+/*
+|--------------------------------------------------------------------------
+| Stop one session
+|--------------------------------------------------------------------------
+*/
+
+async function stopUserSession(
+  userId
+) {
+  const session =
+    sessions.get(
+      userId
+    );
+
+  if (!session) {
+    return false;
+  }
+
+  session.closed =
+    true;
+
+  try {
+    if (session.sock) {
+      try {
+        session.sock.end(
+          new Error(
+            "SCANTY XMD shutting down."
+          )
+        );
+      } catch {}
+    }
+  } finally {
+    sessions.delete(
+      userId
+    );
+  }
+
+  return true;
+}
+
+/*
+|--------------------------------------------------------------------------
 | Exports
 |--------------------------------------------------------------------------
 */
 
 module.exports = {
-
   startPairingSession,
-
   getPairingStatus,
-
   restoreSessions,
-
   removePairingSession,
-
   getSessions,
-
+  getAllSessions,
+  stopUserSession,
   createSocket,
-
   autoViewStatus,
-
   requestPairingCode,
-
   sessions
 };
