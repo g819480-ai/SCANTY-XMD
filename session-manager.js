@@ -2,7 +2,6 @@
 const baileys = require("@whiskeysockets/baileys");
 const makeWASocket = baileys.default;
 const DisconnectReason = baileys.DisconnectReason;
-const fetchLatestBaileysVersion = baileys.fetchLatestBaileysVersion;
 const makeCacheableSignalKeyStore =
   baileys.makeCacheableSignalKeyStore;
 const pino = require("pino");
@@ -20,15 +19,21 @@ const sessions = new Map();
 const pairingRequests = new Map();
 const startLocks = new Map();
 const welcomeLocks = new Map();
-const logger = pino({ level: "silent" });
+const logger = pino({
+  level: "silent"
+});
 const RECONNECT_DELAY = 5000;
-const REQUEST_RETENTION = 30 * 60 * 1000;
+const REQUEST_RETENTION =
+  30 * 60 * 1000;
 const PAIRING_CODE_DELAY = Math.max(
   0,
-  Number(process.env.PAIRING_CODE_DELAY || 3000)
+  Number(
+    process.env.PAIRING_CODE_DELAY || 3000
+  )
 );
 function normalizeNumber(value) {
-  return String(value || "").replace(/\D/g, "");
+  return String(value || "")
+    .replace(/\D/g, "");
 }
 function getOwnerJid(sock) {
   return sock?.user?.id || null;
@@ -37,77 +42,148 @@ function getSession(userId) {
   return sessions.get(userId) || null;
 }
 function getSessionStatus(userId) {
-  return getSession(userId)?.status || "offline";
+  return (
+    getSession(userId)?.status ||
+    "offline"
+  );
 }
 function getAllSessions() {
-  return [...sessions.values()].map(session => ({
-    userId: session.userId,
-    phoneNumber: session.phoneNumber,
-    status: session.status,
-    ownerJid: session.ownerJid
+  return [
+    ...sessions.values()
+  ].map(session => ({
+    userId:
+      session.userId,
+    phoneNumber:
+      session.phoneNumber,
+    status:
+      session.status,
+    ownerJid:
+      session.ownerJid
   }));
 }
-async function withStartLock(userId, operation) {
+async function withStartLock(
+  userId,
+  operation
+) {
   const previous =
-    startLocks.get(userId) || Promise.resolve();
+    startLocks.get(userId) ||
+    Promise.resolve();
   let release;
-  const current = new Promise(resolve => {
-    release = resolve;
-  });
-  startLocks.set(userId, current);
-  await previous.catch(() => {});
+  const current =
+    new Promise(resolve => {
+      release = resolve;
+    });
+  startLocks.set(
+    userId,
+    current
+  );
+  await previous.catch(
+    () => {}
+  );
   try {
     return await operation();
   } finally {
     release();
-    if (startLocks.get(userId) === current) {
-      startLocks.delete(userId);
+    if (
+      startLocks.get(userId) ===
+      current
+    ) {
+      startLocks.delete(
+        userId
+      );
     }
   }
 }
-function rememberPairingRequest(requestId, session) {
-  pairingRequests.set(requestId, {
-    session,
-    createdAt: Date.now(),
-    finishedAt: null
-  });
+function rememberPairingRequest(
+  requestId,
+  session
+) {
+  pairingRequests.set(
+    requestId,
+    {
+      session,
+      createdAt:
+        Date.now(),
+      finishedAt:
+        null
+    }
+  );
 }
-function finishPairingRequest(requestId) {
-  if (!requestId) return;
+function finishPairingRequest(
+  requestId
+) {
+  if (!requestId) {
+    return;
+  }
   const request =
-    pairingRequests.get(requestId);
-  if (request && !request.finishedAt) {
-    request.finishedAt = Date.now();
+    pairingRequests.get(
+      requestId
+    );
+  if (
+    request &&
+    !request.finishedAt
+  ) {
+    request.finishedAt =
+      Date.now();
   }
 }
 function cleanupPairingRequests() {
-  const now = Date.now();
-  for (const [requestId, request] of pairingRequests) {
+  const now =
+    Date.now();
+  for (
+    const [
+      requestId,
+      request
+    ] of pairingRequests
+  ) {
     if (
       request.finishedAt &&
-      now - request.finishedAt > REQUEST_RETENTION
+      now -
+        request.finishedAt >
+        REQUEST_RETENTION
     ) {
-      pairingRequests.delete(requestId);
+      pairingRequests.delete(
+        requestId
+      );
     }
   }
 }
 async function closeSocket(
   session,
-  reason = "SCANTY XMD session closed."
+  reason =
+    "SCANTY XMD session closed."
 ) {
-  if (!session || session.closed) return;
+  if (
+    !session ||
+    session.closed
+  ) {
+    return;
+  }
   session.closed = true;
-  session.manualClose = true;
-  if (session.reconnectTimer) {
-    clearTimeout(session.reconnectTimer);
+  session.manualClose =
+    true;
+  if (
+    session.reconnectTimer
+  ) {
+    clearTimeout(
+      session.reconnectTimer
+    );
   }
-  if (session.pairingTimer) {
-    clearTimeout(session.pairingTimer);
+  if (
+    session.pairingTimer
+  ) {
+    clearTimeout(
+      session.pairingTimer
+    );
   }
-  session.reconnectTimer = null;
-  session.pairingTimer = null;
+  session.reconnectTimer =
+    null;
+  session.pairingTimer =
+    null;
   try {
-    session.sock?.end(new Error(reason));
+    session.sock?.end(
+      new Error(reason)
+    );
   } catch (error) {
     console.error(
       "Socket close error:",
@@ -120,24 +196,34 @@ async function withWelcomeLock(
   operation
 ) {
   const key =
-    accountNumber || "unknown-account";
+    accountNumber ||
+    "unknown-account";
   const previous =
     welcomeLocks.get(key) ||
     Promise.resolve();
   let release;
-  const current = new Promise(resolve => {
-    release = resolve;
-  });
-  welcomeLocks.set(key, current);
-  await previous.catch(() => {});
+  const current =
+    new Promise(resolve => {
+      release = resolve;
+    });
+  welcomeLocks.set(
+    key,
+    current
+  );
+  await previous.catch(
+    () => {}
+  );
   try {
     return await operation();
   } finally {
     release();
     if (
-      welcomeLocks.get(key) === current
+      welcomeLocks.get(key) ===
+      current
     ) {
-      welcomeLocks.delete(key);
+      welcomeLocks.delete(
+        key
+      );
     }
   }
 }
@@ -152,10 +238,14 @@ async function sendFirstWelcome(
     async () => {
       const alreadyWelcomed =
         await WhatsAppAuth.exists({
-          phoneNumber: accountNumber,
-          welcomeSent: true
+          phoneNumber:
+            accountNumber,
+          welcomeSent:
+            true
         });
-      if (alreadyWelcomed) {
+      if (
+        alreadyWelcomed
+      ) {
         await markWelcomeSent(
           session.userId
         );
@@ -165,7 +255,9 @@ async function sendFirstWelcome(
         await getMongoAuth(
           session.userId
         );
-      if (savedAuth?.welcomeSent) {
+      if (
+        savedAuth?.welcomeSent
+      ) {
         return;
       }
       if (
@@ -187,7 +279,9 @@ async function registerConnectedOwner(
 ) {
   const ownerJid =
     getOwnerJid(sock);
-  if (!ownerJid) return;
+  if (!ownerJid) {
+    return;
+  }
   const accountNumber =
     normalizeNumber(
       ownerJid
@@ -201,7 +295,10 @@ async function registerConnectedOwner(
     session.phoneNumber;
   const result =
     await WhatsAppAuth.updateOne(
-      { userId: session.userId },
+      {
+        userId:
+          session.userId
+      },
       {
         $set: {
           ownerJid,
@@ -211,7 +308,9 @@ async function registerConnectedOwner(
         }
       }
     );
-  if (!result.matchedCount) {
+  if (
+    !result.matchedCount
+  ) {
     throw new Error(
       "WhatsApp auth record is unavailable."
     );
@@ -223,6 +322,13 @@ async function registerConnectedOwner(
     accountNumber
   );
 }
+/*
+ * Request a genuine WhatsApp/Baileys
+ * phone-number pairing code.
+ *
+ * This does NOT use the QR payload.
+ * It does NOT create a fake/local code.
+ */
 async function requestPairingCode(
   session,
   sock
@@ -237,18 +343,22 @@ async function requestPairingCode(
   ) {
     return;
   }
-  session.pairingCodeRequested = true;
+  session.pairingCodeRequested =
+    true;
   try {
     /*
-     * Give Baileys time to initialize the transport.
-     * This is NOT a customer cooldown or request limit.
+     * Give the Baileys socket enough time
+     * to initialize its transport.
      */
-    if (PAIRING_CODE_DELAY > 0) {
-      await new Promise(resolve =>
-        setTimeout(
-          resolve,
-          PAIRING_CODE_DELAY
-        )
+    if (
+      PAIRING_CODE_DELAY > 0
+    ) {
+      await new Promise(
+        resolve =>
+          setTimeout(
+            resolve,
+            PAIRING_CODE_DELAY
+          )
       );
     }
     if (
@@ -260,12 +370,36 @@ async function requestPairingCode(
         false;
       return;
     }
+    const phoneNumber =
+      normalizeNumber(
+        session.phoneNumber
+      );
+    if (
+      !/^\d{8,15}$/.test(
+        phoneNumber
+      )
+    ) {
+      throw new Error(
+        "Invalid international phone number."
+      );
+    }
+    /*
+     * Keep the normalized number
+     * in the session.
+     */
+    session.phoneNumber =
+      phoneNumber;
     console.log(
-      `Requesting WhatsApp pairing code for ${session.phoneNumber}`
+      `Requesting WhatsApp pairing code for ${phoneNumber}`
     );
+    /*
+     * This is the real Baileys method.
+     * WhatsApp generates/validates
+     * the actual linking code.
+     */
     const code =
       await sock.requestPairingCode(
-        session.phoneNumber
+        phoneNumber
       );
     if (
       session.closed ||
@@ -273,19 +407,35 @@ async function requestPairingCode(
     ) {
       return;
     }
-    /*
-     * Display exactly the code returned by Baileys,
-     * with only the normal 4+4 visual spacing.
-     */
     const rawCode =
-      String(code)
+      String(code || "")
         .replace(/\s+/g, "")
         .trim();
+    if (
+      !rawCode
+    ) {
+      throw new Error(
+        "WhatsApp returned an empty pairing code."
+      );
+    }
+    /*
+     * Baileys normally returns
+     * an 8-character pairing code.
+     *
+     * We never change the code itself.
+     * We only add visual spacing.
+     */
     session.code =
       rawCode.length === 8
-        ? `${rawCode.slice(0, 4)} ${rawCode.slice(4)}`
+        ? `${rawCode.slice(
+            0,
+            4
+          )} ${rawCode.slice(
+            4
+          )}`
         : rawCode;
-    session.status = "code";
+    session.status =
+      "code";
     session.message =
       "Pairing code ready. Enter it in WhatsApp.";
     console.log(
@@ -300,7 +450,8 @@ async function requestPairingCode(
     }
     session.pairingCodeRequested =
       false;
-    session.status = "failed";
+    session.status =
+      "failed";
     session.message =
       "Could not generate pairing code. Please try again.";
     finishPairingRequest(
@@ -316,23 +467,20 @@ async function requestPairingCode(
 async function createSocket(
   session
 ) {
-  let version;
-  try {
-    const latest =
-      await fetchLatestBaileysVersion();
-    if (latest?.version) {
-      version =
-        latest.version;
-      console.log(
-        `Using Baileys WhatsApp version ${version.join(".")}`
-      );
-    }
-  } catch (error) {
-    console.error(
-      "Could not fetch latest Baileys version. Using library default:",
-      error.message
-    );
-  }
+  /*
+   * IMPORTANT:
+   *
+   * Do not force fetchLatestBaileysVersion()
+   * here.
+   *
+   * QR linking already works with the
+   * installed Baileys version. Forcing an
+   * unrelated latest protocol version can
+   * cause pairing/linking incompatibilities.
+   *
+   * Baileys will use the version compatible
+   * with the installed package.
+   */
   const socketOptions = {
     auth: {
       creds:
@@ -343,23 +491,80 @@ async function createSocket(
           logger
         )
     },
-    printQRInTerminal: false,
+    printQRInTerminal:
+      false,
     logger,
     browser: [
       "SCANTY XMD",
       "Chrome",
       "1.0.0"
     ],
-    markOnlineOnConnect: false,
-    syncFullHistory: false
+    markOnlineOnConnect:
+      false,
+    syncFullHistory:
+      false
   };
-  if (version) {
-    socketOptions.version =
-      version;
-  }
   return makeWASocket(
     socketOptions
   );
+}
+/*
+ * Automatically mark WhatsApp
+ * Status messages as read.
+ *
+ * This only views the status.
+ * It does not react, like, reply,
+ * or post anything.
+ */
+async function autoViewStatus(
+  sock,
+  message
+) {
+  try {
+    if (
+      !message?.key
+    ) {
+      return;
+    }
+    /*
+     * WhatsApp Status messages
+     * use the status broadcast JID.
+     */
+    const remoteJid =
+      message.key
+        .remoteJid;
+    if (
+      remoteJid !==
+      "status@broadcast"
+    ) {
+      return;
+    }
+    /*
+     * Only read an actual
+     * incoming status message.
+     */
+    if (
+      !message.key.id
+    ) {
+      return;
+    }
+    await sock.readMessages([
+      message.key
+    ]);
+    console.log(
+      "WhatsApp status viewed automatically."
+    );
+  } catch (error) {
+    /*
+     * Status viewing must never
+     * break the normal message
+     * handler or WhatsApp session.
+     */
+    console.error(
+      "Auto status view error:",
+      error.message
+    );
+  }
 }
 async function attachSocket(
   session
@@ -378,6 +583,10 @@ async function attachSocket(
     false;
   session.pairingCodeRequested =
     false;
+  /*
+   * Save every Baileys credential
+   * update into MongoDB.
+   */
   sock.ev.on(
     "creds.update",
     async () => {
@@ -397,9 +606,20 @@ async function attachSocket(
       }
     }
   );
+  /*
+   * Handle incoming messages.
+   *
+   * Status messages are first
+   * marked as read automatically.
+   *
+   * Normal messages continue to
+   * the existing message handler.
+   */
   sock.ev.on(
     "messages.upsert",
-    async ({ messages }) => {
+    async ({
+      messages
+    }) => {
       if (
         session.closed ||
         session.sock !== sock ||
@@ -414,6 +634,17 @@ async function attachSocket(
           messages || []
       ) {
         try {
+          /*
+           * Auto-view WhatsApp Status.
+           */
+          await autoViewStatus(
+            sock,
+            message
+          );
+          /*
+           * Keep the existing
+           * SCANTY XMD command handler.
+           */
           await handleMessage(
             sock,
             message,
@@ -428,6 +659,9 @@ async function attachSocket(
       }
     }
   );
+  /*
+   * Connection lifecycle.
+   */
   sock.ev.on(
     "connection.update",
     update => {
@@ -449,10 +683,6 @@ function scheduleReconnect(
   ) {
     return;
   }
-  /*
-   * Do not immediately destroy a pairing request
-   * merely because the first transport closes.
-   */
   session.status =
     "offline";
   session.message =
@@ -535,9 +765,9 @@ async function onConnectionUpdate(
     qr
   } = update;
   /*
-   * QR mode:
-   * keep the raw Baileys QR string in the session.
-   * pairing-server.js converts it to the PNG/data URL.
+   * QR MODE
+   *
+   * This remains unchanged.
    */
   if (
     qr &&
@@ -551,16 +781,22 @@ async function onConnectionUpdate(
       "QR code ready. Scan using WhatsApp.";
   }
   /*
-   * Pair-code mode intentionally does NOT depend
-   * on the QR payload.
+   * PAIRING-CODE MODE
    *
-   * The pairing code is requested independently
-   * after the socket has had time to initialize.
+   * Do NOT wait for a QR payload.
+   *
+   * Do NOT generate a fake code.
+   *
+   * Request the real code directly
+   * from the Baileys socket.
    */
   if (
-    connection === "connecting" &&
-    session.mode === "code" &&
-    !session.auth.state.creds.registered &&
+    connection ===
+      "connecting" &&
+    session.mode ===
+      "code" &&
+    !session.auth.state.creds
+      .registered &&
     !session.pairingCodeRequested &&
     !session.pairingTimer
   ) {
@@ -582,17 +818,24 @@ async function onConnectionUpdate(
       );
   }
   if (
-    connection === "connecting" &&
-    session.status !== "qr" &&
-    session.status !== "code"
+    connection ===
+      "connecting" &&
+    session.status !==
+      "qr" &&
+    session.status !==
+      "code"
   ) {
     session.status =
       "connecting";
     session.message =
       "Connecting to WhatsApp...";
   }
+  /*
+   * CONNECTED
+   */
   if (
-    connection === "open" &&
+    connection ===
+      "open" &&
     !session.opening
   ) {
     session.opening =
@@ -634,7 +877,8 @@ async function onConnectionUpdate(
     return;
   }
   if (
-    connection !== "close" ||
+    connection !==
+      "close" ||
     session.manualClose
   ) {
     return;
@@ -645,8 +889,14 @@ async function onConnectionUpdate(
       ?.output
       ?.statusCode;
   console.error(
-    `WhatsApp connection closed for ${session.userId}. Status code: ${statusCode || "unknown"}`
+    `WhatsApp connection closed for ${session.userId}. Status code: ${
+      statusCode ||
+      "unknown"
+    }`
   );
+  /*
+   * Actual WhatsApp logout.
+   */
   if (
     statusCode ===
     DisconnectReason.loggedOut
@@ -661,8 +911,8 @@ async function onConnectionUpdate(
     return;
   }
   /*
-   * For an ordinary connection loss,
-   * reconnect instead of treating it as logout.
+   * Ordinary connection loss.
+   * Reconnect automatically.
    */
   scheduleReconnect(
     session
@@ -685,16 +935,24 @@ async function createSession({
     mode,
     auth,
     sock: null,
-    status: "starting",
-    code: null,
-    qr: null,
+    status:
+      "starting",
+    code:
+      null,
+    qr:
+      null,
     message:
       "Starting WhatsApp connection...",
-    ownerJid: null,
-    closed: false,
-    manualClose: false,
-    reconnectTimer: null,
-    pairingTimer: null,
+    ownerJid:
+      null,
+    closed:
+      false,
+    manualClose:
+      false,
+    reconnectTimer:
+      null,
+    pairingTimer:
+      null,
     pairingCodeRequested:
       false,
     welcomeInFlight:
@@ -751,7 +1009,8 @@ async function startUserSession(
       return createSession({
         userId,
         phoneNumber,
-        mode: "restore"
+        mode:
+          "restore"
       });
     }
   );
@@ -791,7 +1050,8 @@ async function startPairingSession({
     );
   }
   /*
-   * Every request gets a fresh internal
+   * Every pairing request
+   * gets a fresh internal
    * session ID.
    */
   const userId =
@@ -803,7 +1063,8 @@ async function startPairingSession({
         createSession({
           userId,
           phoneNumber:
-            mode === "code"
+            mode ===
+            "code"
               ? number
               : null,
           requestId,
@@ -832,7 +1093,8 @@ async function getPairingStatus(
     request?.session;
   if (!session) {
     return {
-      status: "failed",
+      status:
+        "failed",
       message:
         "Pairing request not found. Please start again."
     };
