@@ -24,7 +24,6 @@ const startLocks = new Map();
 const welcomeLocks = new Map();
 const logger = pino({ level: "silent" });
 
-const PAIRING_CODE_DELAY = Math.max(1000, Number(process.env.PAIRING_CODE_DELAY || 3000));
 const RECONNECT_DELAY = 5000;
 const REQUEST_RETENTION = 30 * 60 * 1000;
 
@@ -115,16 +114,11 @@ async function withWelcomeLock(accountNumber, operation) {
 
 async function sendFirstWelcome(session, sock, ownerJid, accountNumber) {
   return withWelcomeLock(accountNumber, async () => {
-    const alreadyWelcomed = await WhatsAppAuth.exists({
-      phoneNumber: accountNumber,
-      welcomeSent: true
-    });
+    const alreadyWelcomed = await WhatsAppAuth.exists({ phoneNumber: accountNumber, welcomeSent: true });
     if (alreadyWelcomed) {
-      // Record that this auth row belongs to an account whose first welcome is done.
       await markWelcomeSent(session.userId);
       return;
     }
-
     const savedAuth = await getMongoAuth(session.userId);
     if (savedAuth?.welcomeSent) return;
     if (await sendWelcome(sock, ownerJid)) await markWelcomeSent(session.userId);
@@ -138,15 +132,43 @@ async function registerConnectedOwner(session, sock) {
   session.ownerJid = ownerJid;
   session.phoneNumber = accountNumber || session.phoneNumber;
 
-  // Do not collapse same-number sessions or change the auth identity. Each socket
-  // remains backed by its own MongoDB auth document and its own encryption context.
+  // Keep the auth identity stable: each socket remains backed by its own auth document.
   const result = await WhatsAppAuth.updateOne(
     { userId: session.userId },
     { $set: { ownerJid, phoneNumber: session.phoneNumber || null } }
   );
   if (!result.matchedCount) throw new Error("WhatsApp auth record is unavailable.");
+  await sendFirstWelcome(session, sock, ownerJid, accountNumber);
+}
 
-  await sendFirstWelcome(session, sock, accountNumber);
+async function requestPairingCode(session, sock) {
+  if (
+    session.mode !== "code" ||
+    !session.phoneNumber ||
+    session.auth.state.creds.registered ||
+    session.pairingCodeRequested ||
+    session.closed ||
+    session.sock !== sock
+  ) return;
+
+  // requestPairingCode is triggered from connection.update after Baileys reports
+  // its connection lifecycle, not from an independent wall-clock timer.
+  session.pairingCodeRequested = true;
+  try {
+    const code = await sock.requestPairingCode(session.phoneNumber);
+    if (session.closed || session.sock !== sock) return;
+    session.code = String(code).replace(/(.{4})/g, "$1 ").trim();
+    session.status = "code";
+    session.message = "Pairing code ready. Enter it in WhatsApp.";
+  } catch (error) {
+    if (session.closed || session.sock !== sock) return;
+    session.status = "failed";
+    session.message = "Could not generate pairing code. Please try again.";
+    finishPairingRequest(session.requestId);
+    // Do not tear down the socket here. Connection lifecycle/close handling owns
+    // reconnect and cleanup; this is a pairing request failure, not a logout.
+    console.error("Pairing code error:", error.message);
+  }
 }
 
 function attachSocket(session) {
@@ -163,7 +185,6 @@ function attachSocket(session) {
   session.opening = false;
   session.pairingCodeRequested = false;
 
-  // One listener of each type per socket; callbacks reject stale socket events.
   sock.ev.on("creds.update", async () => {
     if (session.sock !== sock || session.closed) return;
     try {
@@ -187,26 +208,6 @@ function attachSocket(session) {
   sock.ev.on("connection.update", update => {
     void onConnectionUpdate(session, sock, update);
   });
-
-  if (session.mode === "code" && session.phoneNumber && !session.auth.state.creds.registered) {
-    session.pairingTimer = setTimeout(async () => {
-      if (session.closed || session.sock !== sock || session.pairingCodeRequested) return;
-      session.pairingCodeRequested = true;
-      try {
-        const code = await sock.requestPairingCode(session.phoneNumber);
-        if (session.closed || session.sock !== sock) return;
-        session.code = String(code).replace(/(.{4})/g, "$1 ").trim();
-        session.status = "code";
-        session.message = "Pairing code ready. Enter it in WhatsApp.";
-      } catch (error) {
-        session.status = "failed";
-        session.message = "Could not generate pairing code. Please try again.";
-        finishPairingRequest(session.requestId);
-        console.error("Pairing code error:", error.message);
-        await closeSocket(session, "Pairing code request failed.");
-      }
-    }, PAIRING_CODE_DELAY);
-  }
 }
 
 function scheduleReconnect(session) {
@@ -242,10 +243,16 @@ async function onConnectionUpdate(session, sock, update) {
     session.status = "qr";
     session.message = "QR code ready. Scan using WhatsApp.";
   }
-  if (connection === "connecting" && session.status !== "qr" && session.status !== "code") {
-    session.status = "connecting";
-    session.message = "Connecting to WhatsApp...";
+
+  if (connection === "connecting") {
+    if (session.status !== "qr" && session.status !== "code") {
+      session.status = "connecting";
+      session.message = "Connecting to WhatsApp...";
+    }
+    // Pair-code request is made once on Baileys' connection lifecycle event.
+    await requestPairingCode(session, sock);
   }
+
   if (connection === "open" && !session.opening) {
     session.opening = true;
     session.status = "connected";
@@ -264,14 +271,12 @@ async function onConnectionUpdate(session, sock, update) {
     }
     return;
   }
-  if (connection !== "close" || session.manualClose) return;
 
+  if (connection !== "close" || session.manualClose) return;
   if (lastDisconnect?.error?.output?.statusCode === DisconnectReason.loggedOut) {
     session.status = "logged_out";
     session.message = "WhatsApp account logged out.";
     finishPairingRequest(session.requestId);
-    // Keep this session's saved credentials for explicit recovery/admin handling. A logout
-    // must not delete this record or alter any other session's document.
     return;
   }
   scheduleReconnect(session);
@@ -329,8 +334,6 @@ async function startPairingSession({ requestId, mode, phoneNumber }) {
     throw new Error("Enter a valid international phone number.");
   }
 
-  // Every request gets fresh auth state, including requests for a number with a connected
-  // session or another pending request. No existing socket is reused or disconnected.
   const userId = `wa_${crypto.randomUUID()}`;
   const session = await withStartLock(userId, () => createSession({
     userId,
@@ -363,8 +366,6 @@ async function restoreSessions() {
   for (const record of records || []) {
     if (!record.userId || !record.creds?.registered) continue;
     try {
-      // Restore each registered MongoDB auth document independently. No deduplication by
-      // phone/JID: multiple auth records for the same number represent separate devices.
       await startUserSession(record.userId, record.phoneNumber || null);
     } catch (error) {
       console.error("Restore failed for a WhatsApp session:", error.message);
