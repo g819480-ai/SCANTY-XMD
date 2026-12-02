@@ -47,6 +47,7 @@ const logger = pino({
 });
 
 const RECONNECT_DELAY = 5000;
+
 const PAIRING_REQUEST_RETENTION =
   30 * 60 * 1000;
 
@@ -71,18 +72,31 @@ function publicSessionStatus(session) {
   return {
     userId: session.userId,
     requestId: session.requestId,
+
     phoneNumber:
       session.phoneNumber || null,
-    mode: session.mode || null,
-    status: session.status || null,
-    code: session.code || null,
-    qr: session.qr || null,
+
+    mode:
+      session.mode || null,
+
+    status:
+      session.status || null,
+
+    code:
+      session.code || null,
+
+    qr:
+      session.qr || null,
+
     message:
       session.message || null,
+
     messageError:
       session.messageError || null,
+
     connected:
       Boolean(session.connected),
+
     ownerJid:
       session.ownerJid || null
   };
@@ -102,24 +116,34 @@ function updatePairingRequest(session) {
     session.requestId,
     {
       ...existing,
+
       requestId:
         session.requestId,
+
       userId:
         session.userId,
+
       status:
         session.status,
+
       mode:
         session.mode,
+
       phoneNumber:
         session.phoneNumber,
+
       code:
         session.code || null,
+
       qr:
         session.qr || null,
+
       message:
         session.message || null,
+
       messageError:
         session.messageError || null,
+
       updatedAt:
         Date.now()
     }
@@ -217,9 +241,14 @@ async function closeSocket(
     return;
   }
 
-  session.closed = true;
-  session.manualClose = true;
-  session.connected = false;
+  session.closed =
+    true;
+
+  session.manualClose =
+    true;
+
+  session.connected =
+    false;
 
   if (
     session.reconnectTimer
@@ -364,18 +393,21 @@ async function requestPairingCode(
     phoneNumber;
 
   /*
-   * Set this before awaiting Baileys.
-   * Prevents duplicate requests when
-   * WhatsApp emits multiple QR updates.
+   * Prevent duplicate pairing
+   * requests when connection.update
+   * fires more than once.
    */
   session.pairingCodeRequested =
     true;
 
   try {
     console.log(
-      `Requesting WhatsApp pairing code for ${phoneNumber}`
+      `SCANTY XMD requesting WhatsApp pairing code for ${phoneNumber}`
     );
 
+    /*
+     * Baileys pairing code API.
+     */
     const code =
       await sock.requestPairingCode(
         phoneNumber
@@ -390,13 +422,27 @@ async function requestPairingCode(
       return;
     }
 
-    session.code =
+    /*
+     * WhatsApp pairing codes are
+     * normally 8 characters.
+     *
+     * Keep the displayed version
+     * grouped for readability.
+     */
+    const formattedCode =
       String(code)
+        .replace(
+          /\s+/g,
+          ""
+        )
         .replace(
           /(.{4})/g,
           "$1 "
         )
         .trim();
+
+    session.code =
+      formattedCode;
 
     session.status =
       "code";
@@ -412,7 +458,7 @@ async function requestPairingCode(
     );
 
     console.log(
-      `SCANTY XMD pairing code for ${phoneNumber}: ${session.code}`
+      `SCANTY XMD pairing code for ${phoneNumber}: ${formattedCode}`
     );
   } catch (error) {
     if (
@@ -441,30 +487,26 @@ async function requestPairingCode(
       session.requestId
     );
 
-    /*
-     * Keep the socket alive.
-     * Do not delete MongoDB authentication.
-     */
     console.error(
-      "Pairing code error:",
+      "SCANTY XMD pairing code error:",
       session.messageError
     );
   }
 }
 
-
 /*
- * STATUS VIEW + STATUS REACTION
+ * STATUS VIEW + STATUS REACTION ONLY.
  *
- * This function DOES:
- *   - view/read statuses
- *   - react to statuses
+ * This function:
+ *   - views/read statuses
+ *   - reacts to statuses
  *
- * This function DOES NOT:
+ * This function does NOT:
  *   - create statuses
  *   - upload statuses
- *   - post status text
+ *   - publish status text
  *   - publish status media
+ *   - reply to status owners
  */
 async function autoViewStatus(
   sock,
@@ -496,8 +538,7 @@ async function autoViewStatus(
   }
 
   /*
-   * Automatically react to status
-   * using a random reaction.
+   * Automatically react.
    */
   try {
     const reactions = [
@@ -523,6 +564,7 @@ async function autoViewStatus(
         react: {
           text:
             reaction,
+
           key:
             message.key
         }
@@ -597,11 +639,10 @@ async function sendFirstWelcome(
   }
 }
 
-
 /*
  * IMPORTANT:
- * This function MUST be async because
- * requestPairingCode() is awaited below.
+ * This function is async because
+ * pairing-code generation is awaited.
  */
 async function handleConnectionUpdate(
   session,
@@ -648,13 +689,19 @@ async function handleConnectionUpdate(
   }
 
   /*
-   * PAIRING CODE MODE
+   * PHONE PAIRING MODE
    *
-   * Request exactly once from
-   * the QR update.
+   * Important fix:
+   * request the code when the socket
+   * is connecting OR when Baileys
+   * supplies the QR update.
+   *
+   * This prevents pairing from depending
+   * entirely on the QR event.
    */
   if (
-    qr &&
+    (qr ||
+      connection === "connecting") &&
     session.mode === "code" &&
     session.auth?.state?.creds
       ?.registered === false &&
@@ -710,6 +757,9 @@ async function handleConnectionUpdate(
 
     session.code =
       null;
+
+    session.pairingCodeRequested =
+      false;
 
     if (
       session.pairingTimer
@@ -931,8 +981,8 @@ async function startSession(
     null;
 
   /*
-   * New socket means a new pairing
-   * code request is allowed.
+   * A new socket allows a new
+   * pairing-code request.
    */
   session.pairingCodeRequested =
     false;
@@ -1018,12 +1068,7 @@ async function startSession(
     sock;
 
   /*
-   * Pairing code is NOT requested
-   * here.
-   *
-   * It is requested only from
-   * connection.update when Baileys
-   * emits qr.
+   * Connection events.
    */
   sock.ev.on(
     "connection.update",
@@ -1043,6 +1088,9 @@ async function startSession(
     }
   );
 
+  /*
+   * MongoDB credential persistence.
+   */
   sock.ev.on(
     "creds.update",
     async () => {
@@ -1087,10 +1135,11 @@ async function startSession(
         try {
           /*
            * STATUS:
-           * view + react only.
+           * view + react ONLY.
            *
-           * There is NO status creation,
-           * upload, or posting code here.
+           * No status creation.
+           * No status upload.
+           * No status reply.
            */
           if (
             message?.key
@@ -1131,6 +1180,37 @@ async function startSession(
   return session;
 }
 
+/*
+ * Start a new pairing session.
+ *
+ * pairing-server.js calls this function.
+ */
+async function startPairingSession(
+  options = {}
+) {
+  const session =
+    await createSession(
+      options
+    );
+
+  const status =
+    publicSessionStatus(
+      session
+    );
+
+  return {
+    ...status,
+
+    pairingCode:
+      status?.code ||
+      null,
+
+    error:
+      status?.messageError ||
+      null
+  };
+}
+
 async function createSession(
   options = {}
 ) {
@@ -1155,6 +1235,7 @@ async function createSession(
 
   const session = {
     userId,
+
     requestId,
 
     phoneNumber,
@@ -1690,6 +1771,7 @@ module.exports = {
   pairingRequests,
 
   createSession,
+  startPairingSession,
   startSession,
 
   restoreSession,
