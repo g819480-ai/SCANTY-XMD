@@ -28,7 +28,6 @@ function sameAccount(first, second) {
   const b = normalizeJid(second);
   return Boolean(a && b && a === b);
 }
-
 const MEDIA_TYPES = { imageMessage: "image", videoMessage: "video", documentMessage: "document", audioMessage: "audio", stickerMessage: "sticker" };
 function inspectAndUnwrapMessage(rawMessage) {
   if (!rawMessage || typeof rawMessage !== "object") return { message: null, isViewOnce: false };
@@ -49,8 +48,8 @@ function inspectAndUnwrapMessage(rawMessage) {
 }
 function unwrapMessage(message) { return inspectAndUnwrapMessage(message).message || {}; }
 function getText(message) {
-  const c = unwrapMessage(message.message);
-  return (c.conversation || c.extendedTextMessage?.text || c.imageMessage?.caption || c.videoMessage?.caption || c.documentMessage?.caption || c.documentWithCaptionMessage?.message?.documentMessage?.caption || c.buttonsResponseMessage?.selectedButtonId || c.templateButtonReplyMessage?.selectedId || c.listResponseMessage?.singleSelectReply?.selectedRowId || c.interactiveResponseMessage?.nativeFlowResponseMessage?.paramsJson || "").trim();
+  const content = unwrapMessage(message.message);
+  return (content.conversation || content.extendedTextMessage?.text || content.imageMessage?.caption || content.videoMessage?.caption || content.documentMessage?.caption || content.documentWithCaptionMessage?.message?.documentMessage?.caption || content.buttonsResponseMessage?.selectedButtonId || content.templateButtonReplyMessage?.selectedId || content.listResponseMessage?.singleSelectReply?.selectedRowId || content.interactiveResponseMessage?.nativeFlowResponseMessage?.paramsJson || "").trim();
 }
 function getContextInfo(content) {
   if (!content || typeof content !== "object") return null;
@@ -85,17 +84,9 @@ async function downloadMediaBuffer(media, type) {
 async function getSettings(userId) {
   return Settings.findOneAndUpdate({ userId }, { $setOnInsert: { userId } }, { upsert: true, new: true, setDefaultsOnInsert: true });
 }
-async function rekeyCustomerData(from, to) {
-  if (!from || !to || from === to) return;
-  const existing = await Settings.exists({ userId: to });
-  if (!existing) {
-    try { await Settings.updateOne({ userId: from }, { $set: { userId: to } }); }
-    catch (error) { if (error.code !== 11000) throw error; }
-  }
-  await Ban.updateMany({ userId: from }, { $set: { userId: to } });
-}
 
 async function handleMessage(sock, message, session) {
+  const startedAt = process.hrtime.bigint();
   try {
     if (!message?.message || !message.key) return;
     const chat = message.key.remoteJid;
@@ -116,28 +107,46 @@ async function handleMessage(sock, message, session) {
     const reply = body => sock.sendMessage(chat, { text: body }, { quoted: message });
 
     switch (command) {
-      case "ping": await reply(`🏓 Pong!\n\nResponse: ${Date.now() - Date.now()} ms`); break;
-      case "alive": await reply(`╭━━〔 ${settings.botName} 〕━━╮\n┃ Status: Online ✅\n┃ Account: ${session.phoneNumber || "Connected"}\n┃ Prefix: ${prefix}\n╰━━━━━━━━━━━━━━━━━━╯`); break;
-      case "menu": await reply(`╭━━〔 ${settings.botName} 〕━━╮\n┃ ${prefix}ping\n┃ ${prefix}alive\n┃ ${prefix}menu\n┃ ${prefix}settings\n┃ ${prefix}save\n┃ ${prefix}vv\n┃ ${prefix}ban @user\n┃ ${prefix}unban @user\n╰━━━━━━━━━━━━━━━━━━╯`); break;
+      case "ping": {
+        const elapsedMs = Number(process.hrtime.bigint() - startedAt) / 1e6;
+        await reply(`🏓 Pong!\n\nResponse: ${elapsedMs.toFixed(2)} ms`);
+        break;
+      }
+      case "alive":
+        await reply(`╭━━〔 ${settings.botName} 〕━━╮\n┃ Status: Online ✅\n┃ Account: ${session.phoneNumber || "Connected"}\n┃ Prefix: ${prefix}\n╰━━━━━━━━━━━━━━━━━━╯`);
+        break;
+      case "menu":
+        await reply(`╭━━〔 ${settings.botName} 〕━━╮\n┃\n┃ ${prefix}ping\n┃ ${prefix}alive\n┃ ${prefix}menu\n┃ ${prefix}settings\n┃ ${prefix}save\n┃ ${prefix}vv\n┃ ${prefix}ban @user\n┃ ${prefix}unban @user\n┃\n╰━━━━━━━━━━━━━━━━━━╯`);
+        break;
       case "settings": {
-        if (!args.length) { await reply(`⚙️ SETTINGS\n\nPrefix: ${settings.prefix}\nBot name: ${settings.botName}\n\nChange prefix: ${prefix}settings prefix !\nChange name: ${prefix}settings name My Bot`); break; }
+        if (!args.length) {
+          await reply(`⚙️ SETTINGS\n\nPrefix: ${settings.prefix}\nBot name: ${settings.botName}\n\nChange prefix:\n${prefix}settings prefix !\n\nChange name:\n${prefix}settings name My Bot`);
+          break;
+        }
         const option = args.shift().toLowerCase();
         if (option === "prefix") {
-          const value = args[0];
-          if (!value || value.length > 3 || /\s/.test(value)) { await reply("Provide a prefix of 1–3 characters."); break; }
-          settings.prefix = value; await settings.save(); await reply(`✅ Prefix changed to: ${value}`); break;
+          const next = args[0];
+          if (!next || next.length > 3 || /\s/.test(next)) { await reply("Provide a prefix of 1–3 characters."); break; }
+          settings.prefix = next;
+          await settings.save();
+          await reply(`✅ Prefix changed to: ${next}`);
+          break;
         }
         if (option === "name") {
-          const value = args.join(" ").trim();
-          if (!value || value.length > 40) { await reply("Provide a bot name of up to 40 characters."); break; }
-          settings.botName = value; await settings.save(); await reply(`✅ Bot name changed to: ${value}`); break;
+          const next = args.join(" ").trim();
+          if (!next || next.length > 40) { await reply("Provide a bot name of up to 40 characters."); break; }
+          settings.botName = next;
+          await settings.save();
+          await reply(`✅ Bot name changed to: ${next}`);
+          break;
         }
-        await reply("Unknown setting. Type .settings to see options."); break;
+        await reply("Unknown setting. Type .settings to see options.");
+        break;
       }
       case "save":
       case "vv": {
         const quoted = getQuotedMessage(message);
-        if (!quoted) { await reply(`Reply to media with ${prefix}${command}.`); break; }
+        if (!quoted) { await reply(`Reply to an image, video, document, audio or sticker with ${prefix}${command}.`); break; }
         const info = extractMediaInfo(quoted.rawMessage);
         if (command === "vv" && !info.isViewOnce) { await reply("⚠️ The quoted message is not a view-once photo or video."); break; }
         if (info.error || (command === "vv" && !["image", "video"].includes(info.type))) { await reply("⚠️ This quoted media type is not supported."); break; }
@@ -146,12 +155,15 @@ async function handleMessage(sock, message, session) {
           let payload;
           if (info.type === "image") payload = { image: buffer, caption: info.caption || (command === "vv" ? "View-once media" : "📥 Saved media"), ...(info.mimetype ? { mimetype: info.mimetype } : {}) };
           else if (info.type === "video") payload = { video: buffer, caption: info.caption || (command === "vv" ? "View-once media" : "📥 Saved media"), mimetype: info.mimetype || "video/mp4", ...(info.gifPlayback ? { gifPlayback: true } : {}) };
-          else if (info.type === "document") payload = { document: buffer, mimetype: info.mimetype || "application/octet-stream", fileName: info.fileName || `saved-file-${Date.now()}`, ...(info.caption ? { caption: info.caption } : {}) };
-          else if (info.type === "audio") payload = { audio: buffer, mimetype: info.mimetype || (info.ptt ? "audio/ogg; codecs=opus" : "audio/mpeg"), ptt: info.ptt };
+          else if (info.type === "document" && command === "save") payload = { document: buffer, mimetype: info.mimetype || "application/octet-stream", fileName: info.fileName || `saved-file-${Date.now()}`, ...(info.caption ? { caption: info.caption } : {}) };
+          else if (info.type === "audio" && command === "save") payload = { audio: buffer, mimetype: info.mimetype || (info.ptt ? "audio/ogg; codecs=opus" : "audio/mpeg"), ptt: info.ptt };
           else if (info.type === "sticker" && command === "save") payload = { sticker: buffer };
           else { await reply("⚠️ This media type is not supported."); break; }
           await sock.sendMessage(chat, payload, { quoted: message });
-        } catch (error) { console.error(`[SCANTY XMD] .${command} failed:`, error.message); await reply("❌ Unable to retrieve this media. It may have expired or its decryption key may be unavailable."); }
+        } catch (error) {
+          console.error(`[SCANTY XMD] .${command} failed:`, error.message);
+          await reply("❌ Unable to retrieve this media. It may have expired or its decryption key may be unavailable.");
+        }
         break;
       }
       case "ban":
@@ -176,7 +188,8 @@ async function handleMessage(sock, message, session) {
       }
       default: break;
     }
-  } catch (error) { console.error("[SCANTY XMD] Unhandled message-handler error:", error.message); }
+  } catch (error) {
+    console.error("[SCANTY XMD] Unhandled message-handler error:", error.message);
+  }
 }
-
-module.exports = { handleMessage, Settings, Ban, rekeyCustomerData };
+module.exports = { handleMessage, Settings, Ban };

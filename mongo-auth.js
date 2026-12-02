@@ -1,5 +1,6 @@
 "use strict";
 
+const crypto = require("crypto");
 const mongoose = require("mongoose");
 const { initAuthCreds, BufferJSON, makeCacheableSignalKeyStore } = require("@whiskeysockets/baileys");
 const P = require("pino");
@@ -16,12 +17,36 @@ const authSchema = new mongoose.Schema({
 const WhatsAppAuth = mongoose.models.WhatsAppAuth || mongoose.model("WhatsAppAuth", authSchema);
 const logger = P({ level: process.env.LOG_LEVEL || "silent" });
 const userLocks = new Map();
+const ENVELOPE_VERSION = "scanty-aes-256-gcm-v1";
 
-function encode(value) {
-  return JSON.parse(JSON.stringify(value, BufferJSON.replacer));
+function encryptionKey(userId) {
+  const secret = process.env.AUTH_ENCRYPTION_KEY;
+  if (!secret || secret.length < 32) {
+    throw new Error("AUTH_ENCRYPTION_KEY must be configured with at least 32 characters.");
+  }
+  return Buffer.from(crypto.hkdfSync("sha256", Buffer.from(secret), Buffer.from(userId), Buffer.from("SCANTY-XMD MongoDB auth v1"), 32));
 }
-function decode(value) {
-  return JSON.parse(JSON.stringify(value), BufferJSON.reviver);
+function encode(value, userId) {
+  const plain = Buffer.from(JSON.stringify(value, BufferJSON.replacer));
+  const iv = crypto.randomBytes(12);
+  const cipher = crypto.createCipheriv("aes-256-gcm", encryptionKey(userId), iv);
+  const ciphertext = Buffer.concat([cipher.update(plain), cipher.final()]);
+  return {
+    __scantyAuth: ENVELOPE_VERSION,
+    iv: iv.toString("base64"),
+    tag: cipher.getAuthTag().toString("base64"),
+    data: ciphertext.toString("base64")
+  };
+}
+function decode(value, userId) {
+  // Backward compatibility: old records were BufferJSON documents stored unencrypted.
+  if (!value || value.__scantyAuth !== ENVELOPE_VERSION) {
+    return JSON.parse(JSON.stringify(value), BufferJSON.reviver);
+  }
+  const decipher = crypto.createDecipheriv("aes-256-gcm", encryptionKey(userId), Buffer.from(value.iv, "base64"));
+  decipher.setAuthTag(Buffer.from(value.tag, "base64"));
+  const plain = Buffer.concat([decipher.update(Buffer.from(value.data, "base64")), decipher.final()]);
+  return JSON.parse(plain.toString("utf8"), BufferJSON.reviver);
 }
 async function withUserLock(userId, operation) {
   const previous = userLocks.get(userId) || Promise.resolve();
@@ -41,7 +66,7 @@ async function createOrGetAuth(userId) {
     const existing = await WhatsAppAuth.findOne({ userId });
     if (existing) return existing;
     try {
-      return await WhatsAppAuth.create({ userId, creds: encode(initAuthCreds()), keys: [], welcomeSent: false });
+      return await WhatsAppAuth.create({ userId, creds: encode(initAuthCreds(), userId), keys: [], welcomeSent: false });
     } catch (error) {
       if (error.code === 11000) {
         const winner = await WhatsAppAuth.findOne({ userId });
@@ -51,7 +76,6 @@ async function createOrGetAuth(userId) {
     }
   });
 }
-
 function keyName(type, id) { return `${type}:${id}`; }
 function splitKeyName(value) {
   const separator = value.indexOf(":");
@@ -60,15 +84,15 @@ function splitKeyName(value) {
 
 async function useMongoAuthState(userId) {
   if (!userId || typeof userId !== "string") throw new Error("A valid userId is required for MongoDB auth.");
+  encryptionKey(userId); // fail before creating or modifying records if the encryption key is unavailable
   const record = await createOrGetAuth(userId);
-  const creds = decode(record.creds);
+  const creds = decode(record.creds, userId);
   const keyMap = new Map();
   const dirtyKeys = new Map();
-  for (const item of record.keys || []) keyMap.set(keyName(item.type, item.id), decode(item.value));
+  for (const item of record.keys || []) keyMap.set(keyName(item.type, item.id), decode(item.value, userId));
   let saveQueue = Promise.resolve();
 
   async function persist() {
-    // Serialize writes and snapshot mutations so a concurrent key update is never cleared accidentally.
     const operation = async () => {
       const pending = new Map(dirtyKeys);
       const latest = await WhatsAppAuth.findOne({ userId }, { keys: 1 }).lean();
@@ -77,10 +101,10 @@ async function useMongoAuthState(userId) {
       for (const item of latest.keys || []) merged.set(keyName(item.type, item.id), item.value);
       for (const [compound, value] of pending) {
         if (value === null) merged.delete(compound);
-        else merged.set(compound, encode(value));
+        else merged.set(compound, encode(value, userId));
       }
       const keys = [...merged].map(([compound, value]) => ({ ...splitKeyName(compound), value }));
-      const result = await WhatsAppAuth.updateOne({ userId }, { $set: { creds: encode(creds), keys } });
+      const result = await WhatsAppAuth.updateOne({ userId }, { $set: { creds: encode(creds, userId), keys } });
       if (!result.matchedCount) throw new Error("MongoDB auth record is unavailable.");
       for (const [compound, value] of pending) {
         if (dirtyKeys.has(compound) && dirtyKeys.get(compound) === value) dirtyKeys.delete(compound);
@@ -90,7 +114,6 @@ async function useMongoAuthState(userId) {
     saveQueue = next.catch(() => {});
     return next;
   }
-
   const keyStore = {
     get: async (type, ids) => {
       const result = {};
@@ -112,22 +135,26 @@ async function useMongoAuthState(userId) {
   return { state: { creds, keys: makeCacheableSignalKeyStore(keyStore, logger) }, saveCreds: persist };
 }
 
+// Atomic rename only; existing destination auth is never overwritten or merged.
+// Session identity migration is intentionally not used for active sockets: each auth adapter
+// is bound to its original userId, so runtime account identity is tracked by persisted ownerJid.
 async function rekeyMongoAuth(fromUserId, toUserId) {
   if (!fromUserId || !toUserId || fromUserId === toUserId) return false;
-  const [first, second] = [fromUserId, toUserId].sort();
-  return withUserLock(first, () => withUserLock(second, async () => {
-    const target = await WhatsAppAuth.exists({ userId: toUserId });
-    if (target) return false;
-    try {
-      const result = await WhatsAppAuth.updateOne({ userId: fromUserId }, { $set: { userId: toUserId } });
-      return Boolean(result.matchedCount);
-    } catch (error) {
-      if (error.code === 11000) return false;
-      throw error;
-    }
-  }));
+  const source = await WhatsAppAuth.findOne({ userId: fromUserId }).lean();
+  if (!source || await WhatsAppAuth.exists({ userId: toUserId })) return false;
+  const creds = decode(source.creds, fromUserId);
+  const keys = (source.keys || []).map(item => ({ type: item.type, id: item.id, value: encode(decode(item.value, fromUserId), toUserId) }));
+  try {
+    const result = await WhatsAppAuth.updateOne(
+      { userId: fromUserId },
+      { $set: { userId: toUserId, creds: encode(creds, toUserId), keys } }
+    );
+    return Boolean(result.matchedCount);
+  } catch (error) {
+    if (error.code === 11000) return false;
+    throw error;
+  }
 }
-
 async function deleteMongoAuth(userId) {
   if (!userId) throw new Error("A userId is required.");
   return withUserLock(userId, () => WhatsAppAuth.deleteOne({ userId }));
@@ -135,7 +162,11 @@ async function deleteMongoAuth(userId) {
 async function hasMongoAuth(userId) { return Boolean(await WhatsAppAuth.exists({ userId })); }
 async function getMongoAuth(userId) { return WhatsAppAuth.findOne({ userId }).lean(); }
 async function listMongoUsers() {
-  return WhatsAppAuth.find({}, { userId: 1, phoneNumber: 1, ownerJid: 1, "creds.registered": 1, welcomeSent: 1, createdAt: 1, updatedAt: 1 }).lean();
+  const records = await WhatsAppAuth.find({}, { userId: 1, phoneNumber: 1, ownerJid: 1, creds: 1, welcomeSent: 1, createdAt: 1, updatedAt: 1 }).lean();
+  return records.map(record => {
+    try { return { ...record, creds: decode(record.creds, record.userId) }; }
+    catch (error) { console.error("Unable to decrypt one saved auth record; preserving it:", error.message); return { ...record, creds: null }; }
+  });
 }
 async function markWelcomeSent(userId) {
   return WhatsAppAuth.updateOne({ userId, welcomeSent: { $ne: true } }, { $set: { welcomeSent: true } });
