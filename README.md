@@ -1,5 +1,5 @@
 # SCANTY XMD
-
+<!-- Verified on DartNode: DNOS-4CEC8412 -->
 A single Node.js process serves multiple independent WhatsApp accounts. Authentication state, settings, and group ban records are isolated per internal account record and persisted in MongoDB. This project is not integrated with SCANTY HOST.
 
 ## Requirements
