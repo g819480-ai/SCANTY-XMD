@@ -212,11 +212,7 @@ function scheduleReconnect(session) {
   }, RECONNECT_DELAY);
 }
 
-async function requestPairingCode(
-  session,
-  sock,
-  normalizedPhoneNumber
-) {
+async function requestPairingCode(session, sock, normalizedPhoneNumber) {
   if (
     !session ||
     !sock ||
@@ -230,34 +226,34 @@ async function requestPairingCode(
     return;
   }
 
-  if (!/^\d{8,15}$/.test(normalizedPhoneNumber)) {
+  const phoneNumber = normalizeNumber(
+    normalizedPhoneNumber || session.phoneNumber
+  );
+
+  if (!phoneNumber) {
     session.status = "failed";
-    session.message =
-      "Enter a valid phone number with country code.";
+    session.message = "Phone number is required.";
     session.messageError = null;
 
     updatePairingRequest(session);
     finishPairingRequest(session.requestId);
-
     return;
   }
 
+  session.phoneNumber = phoneNumber;
+
   /*
-   * Set this BEFORE awaiting requestPairingCode().
-   *
-   * Baileys can emit multiple connection.update events containing
-   * the same QR. This prevents multiple pairing-code requests.
+   * Mark requested BEFORE awaiting Baileys.
+   * Multiple QR updates can arrive for the same socket.
    */
   session.pairingCodeRequested = true;
 
   try {
     console.log(
-      `Requesting WhatsApp pairing code for ${normalizedPhoneNumber}`
+      `Requesting WhatsApp pairing code for ${phoneNumber}`
     );
 
-    const code = await sock.requestPairingCode(
-      normalizedPhoneNumber
-    );
+    const code = await sock.requestPairingCode(phoneNumber);
 
     if (!isCurrentSocket(session, sock)) {
       return;
@@ -275,7 +271,7 @@ async function requestPairingCode(
     updatePairingRequest(session);
 
     console.log(
-      `SCANTY XMD pairing code for ${normalizedPhoneNumber}: ${session.code}`
+      `SCANTY XMD pairing code for ${phoneNumber}: ${session.code}`
     );
   } catch (error) {
     if (!isCurrentSocket(session, sock)) {
@@ -285,144 +281,19 @@ async function requestPairingCode(
     session.status = "failed";
     session.message =
       "Could not generate pairing code. Please try again.";
-    session.messageError = safeError(error);
+    session.messageError =
+      error?.message || String(error);
 
     updatePairingRequest(session);
     finishPairingRequest(session.requestId);
 
-    /*
-     * IMPORTANT:
-     * Do NOT close the socket here.
-     *
-     * requestPairingCode() failing does not mean the WhatsApp
-     * socket should be deliberately terminated.
-     */
+    // IMPORTANT: keep the socket alive.
     console.error(
       "Pairing code error:",
       session.messageError
     );
   }
 }
-
-async function autoViewStatus(sock, message) {
-  try {
-    const key = message?.key;
-
-    if (
-      !key ||
-      key.remoteJid !== "status@broadcast" ||
-      !key.id
-    ) {
-      return false;
-    }
-
-    await sock.readMessages([
-      {
-        remoteJid: "status@broadcast",
-        id: key.id,
-        participant: key.participant || undefined,
-        fromMe: false
-      }
-    ]);
-
-    console.log(
-      `SCANTY XMD auto-viewed WhatsApp status: ${key.id}`
-    );
-
-    return true;
-  } catch (error) {
-    console.error(
-      "SCANTY XMD status view failed:",
-      safeError(error)
-    );
-
-    return false;
-  }
-}
-
-async function sendFirstWelcome(session, sock) {
-  if (!session || !sock) return;
-
-  if (!session.ownerJid) {
-    session.ownerJid =
-      sock.user?.id ||
-      session.ownerJid ||
-      null;
-  }
-
-  if (!session.ownerJid) {
-    return;
-  }
-
-  if (session.welcomeSent) {
-    return;
-  }
-
-  try {
-    if (typeof sendWelcome === "function") {
-      await sendWelcome(sock, session.ownerJid);
-    }
-
-    session.welcomeSent = true;
-
-    try {
-      await markWelcomeSent(session.userId);
-    } catch (error) {
-      console.error(
-        "Could not mark MongoDB welcome as sent:",
-        safeError(error)
-      );
-    }
-
-    console.log(
-      `SCANTY XMD welcome message sent to ${session.ownerJid}`
-    );
-  } catch (error) {
-    console.error(
-      "SCANTY XMD welcome message failed:",
-      safeError(error)
-    );
-  }
-}
-
-async function handleConnectionUpdate(
-  session,
-  sock,
-  update
-) {
-  if (!isCurrentSocket(session, sock)) {
-    return;
-  }
-
-  const {
-    connection,
-    lastDisconnect,
-    qr
-  } = update || {};
-
-  /*
-   * QR is the readiness signal used for BOTH modes.
-   *
-   * QR mode:
-   *   store QR and wait for scan.
-   *
-   * Code mode:
-   *   use the QR-bearing update as the signal that the same
-   *   socket is ready for requestPairingCode().
-   */
-  if (qr && session.mode === "qr") {
-    session.qr = qr;
-    session.status = "qr";
-    session.message =
-      "QR code ready. Scan using WhatsApp.";
-    session.messageError = null;
-
-    updatePairingRequest(session);
-
-    console.log(
-      `SCANTY XMD QR ready for ${session.userId}`
-    );
-  }
 
   if (
     qr &&
