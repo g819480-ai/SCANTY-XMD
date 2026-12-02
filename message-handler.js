@@ -1,3 +1,5 @@
+// message-handler.js
+
 const fs = require("fs");
 const path = require("path");
 const mongoose = require("mongoose");
@@ -6,19 +8,21 @@ const {
   downloadMediaMessage
 } = require("@whiskeysockets/baileys");
 
-const PREFIX = process.env.PREFIX || ".";
+const DEFAULT_PREFIX = process.env.PREFIX || ".";
+
+// ==========================================
+// DATABASE: CUSTOMER-SPECIFIC BAN RECORDS
+// ==========================================
 
 const banSchema = new mongoose.Schema(
   {
     userId: {
       type: String,
-      required: true,
-      index: true
+      required: true
     },
     groupJid: {
       type: String,
-      required: true,
-      index: true
+      required: true
     },
     participantJid: {
       type: String,
@@ -45,6 +49,40 @@ const Ban =
   mongoose.models.ScantyXmdBan ||
   mongoose.model("ScantyXmdBan", banSchema);
 
+// ==========================================
+// OWNER IDENTIFICATION
+// ==========================================
+
+function cleanPhoneNumber(number) {
+  return String(number || "").replace(/\D/g, "");
+}
+
+function getOwnerJid(session) {
+  if (session.ownerJid) {
+    return session.ownerJid;
+  }
+
+  const phone = cleanPhoneNumber(
+    session.phoneNumber
+  );
+
+  if (!phone) return null;
+
+  return `${phone}@s.whatsapp.net`;
+}
+
+function getSenderJid(msg) {
+  if (msg.key.participant) {
+    return msg.key.participant;
+  }
+
+  return msg.key.remoteJid;
+}
+
+// ==========================================
+// MESSAGE HELPERS
+// ==========================================
+
 function getMessageText(message) {
   if (!message) return "";
 
@@ -65,15 +103,21 @@ function unwrapMessage(message) {
   if (!message) return null;
 
   if (message.ephemeralMessage) {
-    return unwrapMessage(message.ephemeralMessage.message);
+    return unwrapMessage(
+      message.ephemeralMessage.message
+    );
   }
 
   if (message.viewOnceMessage) {
-    return unwrapMessage(message.viewOnceMessage.message);
+    return unwrapMessage(
+      message.viewOnceMessage.message
+    );
   }
 
   if (message.viewOnceMessageV2) {
-    return unwrapMessage(message.viewOnceMessageV2.message);
+    return unwrapMessage(
+      message.viewOnceMessageV2.message
+    );
   }
 
   if (message.viewOnceMessageV2Extension) {
@@ -85,82 +129,79 @@ function unwrapMessage(message) {
   return message;
 }
 
-function getSender(msg) {
-  if (msg.key.fromMe) {
-    return msg.key.remoteJid;
-  }
-
-  return (
-    msg.key.participant ||
-    msg.key.remoteJid
-  );
-}
-
 function isGroup(jid) {
-  return jid && jid.endsWith("@g.us");
+  return Boolean(
+    jid && jid.endsWith("@g.us")
+  );
 }
 
 function normalizeJid(jid) {
   if (!jid) return null;
 
-  if (jid.includes("@")) {
-    return jid;
-  }
+  if (jid.includes("@")) return jid;
 
-  return `${jid.replace(/\D/g, "")}@s.whatsapp.net`;
+  return `${cleanPhoneNumber(jid)}@s.whatsapp.net`;
 }
 
 function getMentionedUser(msg) {
-  const message = msg.message;
+  const context =
+    msg.message?.extendedTextMessage?.contextInfo;
 
-  if (!message) return null;
-
-  const extended =
-    message.extendedTextMessage;
-
-  const mentioned =
-    extended?.contextInfo?.mentionedJid;
-
-  if (mentioned && mentioned.length > 0) {
-    return mentioned[0];
+  if (context?.mentionedJid?.length) {
+    return context.mentionedJid[0];
   }
 
-  const quotedParticipant =
-    extended?.contextInfo?.participant;
-
-  if (quotedParticipant) {
-    return quotedParticipant;
+  if (context?.participant) {
+    return context.participant;
   }
 
   return null;
 }
 
-async function getGroupAdminStatus(sock, groupJid, senderJid) {
+async function sendText(sock, jid, text) {
+  return sock.sendMessage(jid, { text });
+}
+
+// ==========================================
+// GROUP ADMIN CHECK
+// ==========================================
+
+async function getGroupAdminStatus(
+  sock,
+  groupJid,
+  senderJid
+) {
   try {
     const metadata =
       await sock.groupMetadata(groupJid);
 
-    const participant =
+    const sender =
       metadata.participants.find(
-        p => p.id === senderJid
+        participant =>
+          participant.id === senderJid
+      );
+
+    const botId =
+      sock.user?.id?.split(":")[0] +
+      "@s.whatsapp.net";
+
+    const bot =
+      metadata.participants.find(
+        participant =>
+          participant.id === sock.user?.id ||
+          participant.id === botId
       );
 
     return {
       isAdmin:
-        participant?.admin === "admin" ||
-        participant?.admin === "superadmin",
+        sender?.admin === "admin" ||
+        sender?.admin === "superadmin",
 
       isBotAdmin:
-        metadata.participants.some(
-          p =>
-            p.id === sock.user?.id &&
-            (
-              p.admin === "admin" ||
-              p.admin === "superadmin"
-            )
-        )
+        bot?.admin === "admin" ||
+        bot?.admin === "superadmin"
     };
-  } catch (error) {
+  } catch {
     return {
       isAdmin: false,
       isBotAdmin: false
@@ -168,11 +209,21 @@ async function getGroupAdminStatus(sock, groupJid, senderJid) {
   }
 }
 
-async function sendText(sock, jid, text) {
-  return sock.sendMessage(jid, {
-    text
-  });
+// ==========================================
+// PING
+// ==========================================
+
+async function handlePing(sock, jid) {
+  await sendText(
+    sock,
+    jid,
+    "🏓 Pong!\nSCANTY XMD is responding."
+  );
 }
+
+// ==========================================
+// ALIVE
+// ==========================================
 
 function getUptime() {
   const seconds =
@@ -182,27 +233,15 @@ function getUptime() {
     Math.floor(seconds / 86400);
 
   const hours =
-    Math.floor(
-      (seconds % 86400) / 3600
-    );
+    Math.floor((seconds % 86400) / 3600);
 
   const minutes =
-    Math.floor(
-      (seconds % 3600) / 60
-    );
+    Math.floor((seconds % 3600) / 60);
 
   const secs =
     seconds % 60;
 
   return `${days}d ${hours}h ${minutes}m ${secs}s`;
-}
-
-async function handlePing(sock, jid) {
-  await sendText(
-    sock,
-    jid,
-    "🏓 Pong!\nSCANTY XMD is responding."
-  );
 }
 
 async function handleAlive(sock, jid, session) {
@@ -214,12 +253,15 @@ async function handleAlive(sock, jid, session) {
       "┃",
       "┃ Status: ONLINE 🟢",
       `┃ Uptime: ${getUptime()}`,
-      `┃ User: ${session.userId}`,
       "┃",
       "╰━━━━━━━━━━━━━━━━━━╯"
     ].join("\n")
   );
 }
+
+// ==========================================
+// MENU
+// ==========================================
 
 async function handleMenu(sock, jid) {
   await sendText(
@@ -228,12 +270,12 @@ async function handleMenu(sock, jid) {
     [
       "╭━━━〔 SCANTY XMD 〕━━━╮",
       "┃",
+      "┃ .save",
       "┃ .ping",
       "┃ .alive",
       "┃ .menu",
       "┃ .settings",
       "┃ .vv",
-      "┃ .save",
       "┃ .ban",
       "┃ .unban",
       "┃",
@@ -244,173 +286,157 @@ async function handleMenu(sock, jid) {
   );
 }
 
-async function handleSettings(sock, jid, session, args) {
-  const User =
-    mongoose.models.User;
+// ==========================================
+// SETTINGS
+// ==========================================
+
+async function handleSettings(
+  sock,
+  jid,
+  session,
+  args
+) {
+  const User = mongoose.models.User;
 
   if (!User) {
-    await sendText(
+    return sendText(
       sock,
       jid,
-      "Settings database model is not available."
+      "Settings database is unavailable."
     );
-    return;
   }
 
-  let user =
+  const user =
     await User.findOne({
       userId: session.userId
     });
 
   if (!user) {
-    await sendText(
+    return sendText(
       sock,
       jid,
-      "User settings could not be found."
+      "Customer settings were not found."
     );
-    return;
-  }
-
-  if (!user.settings) {
-    user.settings = {
-      prefix: PREFIX,
-      botName: "SCANTY XMD"
-    };
   }
 
   const action =
     (args[0] || "").toLowerCase();
 
   if (!action) {
-    await sendText(
+    return sendText(
       sock,
       jid,
       [
         "╭━━━〔 SETTINGS 〕━━━╮",
         "┃",
-        `┃ Bot: ${user.settings.botName || "SCANTY XMD"}`,
-        `┃ Prefix: ${user.settings.prefix || PREFIX}`,
-        "┃ Status: Active",
+        `┃ Bot: ${user.settings?.botName || "SCANTY XMD"}`,
+        `┃ Prefix: ${user.settings?.prefix || DEFAULT_PREFIX}`,
         "┃",
         "╰━━━━━━━━━━━━━━━━━━╯",
         "",
-        "Usage:",
         ".settings prefix !",
         ".settings botname NAME"
       ].join("\n")
     );
+  }
 
-    return;
+  if (!user.settings) {
+    user.settings = {
+      prefix: DEFAULT_PREFIX,
+      botName: "SCANTY XMD"
+    };
   }
 
   if (action === "prefix") {
-    const newPrefix = args[1];
+    const prefix = args[1];
 
-    if (!newPrefix) {
-      await sendText(
+    if (!prefix || prefix.length > 3) {
+      return sendText(
         sock,
         jid,
-        `Current prefix: ${user.settings.prefix || PREFIX}`
+        "Provide a prefix between 1 and 3 characters."
       );
-      return;
     }
 
-    if (newPrefix.length > 3) {
-      await sendText(
-        sock,
-        jid,
-        "Prefix must be 1-3 characters."
-      );
-      return;
-    }
+    user.settings.prefix = prefix;
 
-    user.settings.prefix =
-      newPrefix;
-
+    user.markModified("settings");
     await user.save();
 
-    await sendText(
+    return sendText(
       sock,
       jid,
-      `Prefix changed to: ${newPrefix}`
+      `✅ Prefix changed to ${prefix}`
     );
-
-    return;
   }
 
   if (action === "botname") {
-    const newName =
+    const name =
       args.slice(1).join(" ").trim();
 
-    if (!newName) {
-      await sendText(
+    if (!name) {
+      return sendText(
         sock,
         jid,
-        `Current bot name: ${user.settings.botName || "SCANTY XMD"}`
+        "Usage: .settings botname NAME"
       );
-      return;
     }
 
     user.settings.botName =
-      newName.substring(0, 40);
+      name.substring(0, 40);
 
+    user.markModified("settings");
     await user.save();
 
-    await sendText(
+    return sendText(
       sock,
       jid,
-      `Bot name changed to: ${user.settings.botName}`
+      `✅ Bot name changed to ${user.settings.botName}`
     );
-
-    return;
   }
 
-  await sendText(
+  return sendText(
     sock,
     jid,
-    [
-      "Unknown settings option.",
-      "",
-      ".settings",
-      ".settings prefix !",
-      ".settings botname NAME"
-    ].join("\n")
+    "Unknown setting. Use .settings to see options."
   );
 }
 
-async function handleSave(sock, jid, msg, session) {
+// ==========================================
+// MEDIA SAVE
+// ==========================================
+
+async function handleSave(
+  sock,
+  jid,
+  msg,
+  session
+) {
   const message =
     unwrapMessage(msg.message);
 
   if (!message) {
-    await sendText(
-      sock,
-      jid,
-      "Reply to an image, video, audio, document or sticker with .save."
-    );
-    return;
-  }
-
-  const mediaType =
-    message.imageMessage
-      ? "image"
-      : message.videoMessage
-      ? "video"
-      : message.audioMessage
-      ? "audio"
-      : message.documentMessage
-      ? "document"
-      : message.stickerMessage
-      ? "sticker"
-      : null;
-
-  if (!mediaType) {
-    await sendText(
+    return sendText(
       sock,
       jid,
       "Reply to media with .save."
     );
-    return;
+  }
+
+  const mediaType =
+    message.imageMessage ? "image" :
+    message.videoMessage ? "video" :
+    message.audioMessage ? "audio" :
+    message.documentMessage ? "document" :
+    message.stickerMessage ? "sticker" :
+    null;
+
+  if (!mediaType) {
+    return sendText(
+      sock,
+      jid,
+      "Reply to an image, video, audio, document or sticker with .save."
+    );
   }
 
   try {
@@ -429,7 +455,7 @@ async function handleSave(sock, jid, msg, session) {
         }
       );
 
-    const saveDir =
+    const directory =
       path.join(
         process.cwd(),
         "saved",
@@ -437,163 +463,81 @@ async function handleSave(sock, jid, msg, session) {
       );
 
     fs.mkdirSync(
-      saveDir,
-      {
-        recursive: true
-      }
+      directory,
+      { recursive: true }
     );
 
     const extension =
-      getExtension(
-        mediaType,
-        message
-      );
+      mediaType === "image" ? "jpg" :
+      mediaType === "video" ? "mp4" :
+      mediaType === "audio" ? "mp3" :
+      mediaType === "sticker" ? "webp" :
+      path.extname(
+        message.documentMessage?.fileName || ""
+      ).replace(".", "") || "bin";
 
     const filename =
       `${Date.now()}.${extension}`;
 
-    const filePath =
-      path.join(
-        saveDir,
-        filename
-      );
-
     fs.writeFileSync(
-      filePath,
+      path.join(directory, filename),
       buffer
     );
 
     await sendText(
       sock,
       jid,
-      [
-        "✅ Media saved successfully.",
-        "",
-        `Type: ${mediaType}`,
-        `File: ${filename}`
-      ].join("\n")
+      `✅ Media saved successfully.\nFile: ${filename}`
     );
   } catch (error) {
-    console.error(
-      "Save error:",
-      error
-    );
+    console.error("Save error:", error);
 
     await sendText(
       sock,
       jid,
-      "❌ Failed to save the media."
+      "❌ Could not save this media."
     );
   }
 }
 
-function getExtension(type, message) {
-  if (type === "image") {
-    const mime =
-      message.imageMessage?.mimetype || "";
+// ==========================================
+// VIEW ONCE
+// ==========================================
 
-    if (mime.includes("png")) {
-      return "png";
-    }
+async function handleViewOnce(
+  sock,
+  jid,
+  msg
+) {
+  const original = msg.message;
 
-    if (mime.includes("webp")) {
-      return "webp";
-    }
+  const isViewOnce = Boolean(
+    original?.viewOnceMessage ||
+    original?.viewOnceMessageV2 ||
+    original?.viewOnceMessageV2Extension
+  );
 
-    return "jpg";
-  }
-
-  if (type === "video") {
-    return "mp4";
-  }
-
-  if (type === "audio") {
-    return "mp3";
-  }
-
-  if (type === "sticker") {
-    return "webp";
-  }
-
-  if (type === "document") {
-    const fileName =
-      message.documentMessage?.fileName;
-
-    if (fileName) {
-      const ext =
-        path.extname(fileName);
-
-      if (ext) {
-        return ext.replace(".", "");
-      }
-    }
-
-    return "bin";
-  }
-
-  return "bin";
-}
-
-async function handleViewOnce(sock, jid, msg) {
-  const original =
-    msg.message;
-
-  if (!original) {
-    await sendText(
+  if (!isViewOnce) {
+    return sendText(
       sock,
       jid,
-      "Reply to a view-once image, video or audio with .vv."
+      "Reply to view-once media with .vv."
     );
-    return;
   }
 
   const media =
     unwrapMessage(original);
 
-  if (!media) {
-    await sendText(
+  const image = media?.imageMessage;
+  const video = media?.videoMessage;
+  const audio = media?.audioMessage;
+
+  if (!image && !video && !audio) {
+    return sendText(
       sock,
       jid,
-      "❌ Unable to read the media."
+      "Unsupported view-once media type."
     );
-    return;
-  }
-
-  const isViewOnce =
-    !!(
-      original.viewOnceMessage ||
-      original.viewOnceMessageV2 ||
-      original.viewOnceMessageV2Extension
-    );
-
-  if (!isViewOnce) {
-    await sendText(
-      sock,
-      jid,
-      "❌ That message is not view-once media."
-    );
-    return;
-  }
-
-  let type = null;
-  let mediaData = null;
-
-  if (media.imageMessage) {
-    type = "image";
-    mediaData = media.imageMessage;
-  } else if (media.videoMessage) {
-    type = "video";
-    mediaData = media.videoMessage;
-  } else if (media.audioMessage) {
-    type = "audio";
-    mediaData = media.audioMessage;
-  } else {
-    await sendText(
-      sock,
-      jid,
-      "❌ Unsupported view-once media."
-    );
-    return;
   }
 
   try {
@@ -612,97 +556,84 @@ async function handleViewOnce(sock, jid, msg) {
         }
       );
 
-    if (type === "image") {
+    if (image) {
       await sock.sendMessage(
         jid,
         {
           image: buffer,
-          caption:
-            mediaData.caption ||
-            ""
+          caption: image.caption || ""
         }
       );
-    }
-
-    if (type === "video") {
+    } else if (video) {
       await sock.sendMessage(
         jid,
         {
           video: buffer,
-          caption:
-            mediaData.caption ||
-            ""
+          caption: video.caption || ""
         }
       );
-    }
-
-    if (type === "audio") {
+    } else {
       await sock.sendMessage(
         jid,
         {
           audio: buffer,
-          mimetype:
-            mediaData.mimetype ||
-            "audio/mp4"
+          mimetype: audio.mimetype || "audio/mp4"
         }
       );
     }
-
-    await sendText(
-      sock,
-      jid,
-      "✅ View-once media recovered."
-    );
   } catch (error) {
-    console.error(
-      "View-once error:",
-      error
-    );
+    console.error("View-once error:", error);
 
     await sendText(
       sock,
       jid,
-      "❌ Failed to recover the view-once media."
+      "❌ Could not process this media."
     );
   }
 }
 
-async function handleBan(sock, jid, msg, session) {
+// ==========================================
+// BAN
+// ==========================================
+
+async function handleBan(
+  sock,
+  jid,
+  msg,
+  session
+) {
   if (!isGroup(jid)) {
-    await sendText(
+    return sendText(
       sock,
       jid,
-      "❌ .ban can only be used in groups."
+      ".ban can only be used in groups."
     );
-    return;
   }
 
   const sender =
-    getSender(msg);
+    getSenderJid(msg);
 
-  const adminStatus =
+  const admin =
     await getGroupAdminStatus(
       sock,
       jid,
       sender
     );
 
-  if (!adminStatus.isAdmin) {
-    await sendText(
+  if (!admin.isAdmin) {
+    return sendText(
       sock,
       jid,
-      "❌ Only group admins can use .ban."
+      "Only group admins can use .ban."
     );
-    return;
   }
 
-  if (!adminStatus.isBotAdmin) {
-    await sendText(
+  if (!admin.isBotAdmin) {
+    return sendText(
       sock,
       jid,
-      "❌ Make SCANTY XMD a group admin first."
+      "Make SCANTY XMD a group admin first."
     );
-    return;
   }
 
   const target =
@@ -711,21 +642,11 @@ async function handleBan(sock, jid, msg, session) {
     );
 
   if (!target) {
-    await sendText(
+    return sendText(
       sock,
       jid,
-      "Reply to the user's message or mention the user with .ban."
+      "Reply to a member's message or mention them with .ban."
     );
-    return;
-  }
-
-  if (target === sock.user?.id) {
-    await sendText(
-      sock,
-      jid,
-      "❌ I cannot ban myself."
-    );
-    return;
   }
 
   try {
@@ -756,49 +677,53 @@ async function handleBan(sock, jid, msg, session) {
     await sendText(
       sock,
       jid,
-      `🚫 @${target.split("@")[0]} has been banned.`,
+      `🚫 @${target.split("@")[0]} has been banned.`
     );
   } catch (error) {
-    console.error(
-      "Ban error:",
-      error
-    );
+    console.error("Ban error:", error);
 
     await sendText(
       sock,
       jid,
-      "❌ Failed to ban that user."
+      "❌ Could not ban that member."
     );
   }
 }
 
-async function handleUnban(sock, jid, msg, session) {
+// ==========================================
+// UNBAN
+// ==========================================
+
+async function handleUnban(
+  sock,
+  jid,
+  msg,
+  session
+) {
   if (!isGroup(jid)) {
-    await sendText(
+    return sendText(
       sock,
       jid,
-      "❌ .unban can only be used in groups."
+      ".unban can only be used in groups."
     );
-    return;
   }
 
   const sender =
-    getSender(msg);
+    getSenderJid(msg);
 
-  const adminStatus =
+  const admin =
     await getGroupAdminStatus(
       sock,
       jid,
       sender
     );
 
-  if (!adminStatus.isAdmin) {
-    await sendText(
+  if (!admin.isAdmin) {
+    return sendText(
       sock,
       jid,
-      "❌ Only group admins can use .unban."
+      "Only group admins can use .unban."
     );
-    return;
   }
 
   const target =
@@ -807,12 +732,11 @@ async function handleUnban(sock, jid, msg, session) {
     );
 
   if (!target) {
-    await sendText(
+    return sendText(
       sock,
       jid,
-      "Reply to the user's message or mention the user with .unban."
+      "Reply to the member's message or mention them with .unban."
     );
-    return;
   }
 
   const result =
@@ -822,58 +746,66 @@ async function handleUnban(sock, jid, msg, session) {
       participantJid: target
     });
 
-  if (result.deletedCount > 0) {
+  if (result.deletedCount) {
     await sendText(
       sock,
       jid,
-      `✅ @${target.split("@")[0]} has been unbanned.`
+      `✅ @${target.split("@")[0]} removed from SCANTY XMD's ban list.`
     );
   } else {
     await sendText(
       sock,
       jid,
-      "ℹ️ That user is not currently banned by SCANTY XMD."
+      "That member is not on this session's ban list."
     );
   }
 }
 
+// ==========================================
+// MAIN MESSAGE HANDLER
+// ==========================================
+
 async function handleMessage(session, msg) {
   try {
-    if (!session || !session.sock) {
+    if (!session || !session.sock || !msg?.message) {
       return;
     }
 
-    if (!msg || !msg.message) {
+    if (msg.key.fromMe) return;
+
+    const sock = session.sock;
+    const jid = msg.key.remoteJid;
+
+    if (!jid || jid === "status@broadcast") {
       return;
     }
 
-    if (msg.key.fromMe) {
+    // Only the linked WhatsApp account can issue commands.
+    const ownerJid = getOwnerJid(session);
+    const senderJid = getSenderJid(msg);
+
+    if (!ownerJid || !senderJid) {
+      console.warn(
+        `Ignoring command: owner identity missing for ${session.userId}`
+      );
       return;
     }
 
-    const sock =
-      session.sock;
-
-    const jid =
-      msg.key.remoteJid;
-
-    if (!jid) {
+    if (
+      normalizeJid(senderJid) !==
+      normalizeJid(ownerJid)
+    ) {
       return;
     }
 
     const text =
-      getMessageText(msg.message)
-        .trim();
+      getMessageText(msg.message).trim();
 
-    if (!text) {
-      return;
-    }
+    if (!text) return;
 
-    const User =
-      mongoose.models.User;
+    const User = mongoose.models.User;
 
-    let prefix =
-      PREFIX;
+    let prefix = DEFAULT_PREFIX;
 
     if (User) {
       const user =
@@ -881,22 +813,16 @@ async function handleMessage(session, msg) {
           userId: session.userId
         }).lean();
 
-      if (user?.settings?.prefix) {
-        prefix =
-          user.settings.prefix;
-      }
+      prefix =
+        user?.settings?.prefix || DEFAULT_PREFIX;
     }
 
-    if (!text.startsWith(prefix)) {
-      return;
-    }
+    if (!text.startsWith(prefix)) return;
 
     const commandLine =
       text.slice(prefix.length).trim();
 
-    if (!commandLine) {
-      return;
-    }
+    if (!commandLine) return;
 
     const parts =
       commandLine.split(/\s+/);
@@ -904,82 +830,39 @@ async function handleMessage(session, msg) {
     const command =
       parts.shift().toLowerCase();
 
-    const args =
-      parts;
+    const args = parts;
 
     switch (command) {
       case "ping":
-        await handlePing(
-          sock,
-          jid
-        );
-        break;
+        return handlePing(sock, jid);
 
       case "alive":
-        await handleAlive(
-          sock,
-          jid,
-          session
-        );
-        break;
+        return handleAlive(sock, jid, session);
 
       case "menu":
-        await handleMenu(
-          sock,
-          jid
-        );
-        break;
+        return handleMenu(sock, jid);
 
       case "settings":
-        await handleSettings(
-          sock,
-          jid,
-          session,
-          args
-        );
-        break;
+        return handleSettings(sock, jid, session, args);
 
       case "save":
-        await handleSave(
-          sock,
-          jid,
-          msg,
-          session
-        );
-        break;
+        return handleSave(sock, jid, msg, session);
 
       case "vv":
-        await handleViewOnce(
-          sock,
-          jid,
-          msg
-        );
-        break;
+        return handleViewOnce(sock, jid, msg);
 
       case "ban":
-        await handleBan(
-          sock,
-          jid,
-          msg,
-          session
-        );
-        break;
+        return handleBan(sock, jid, msg, session);
 
       case "unban":
-        await handleUnban(
-          sock,
-          jid,
-          msg,
-          session
-        );
-        break;
+        return handleUnban(sock, jid, msg, session);
 
       default:
-        break;
+        return;
     }
   } catch (error) {
     console.error(
-      "Message handler error:",
+      "SCANTY XMD message handler error:",
       error
     );
   }
