@@ -1,873 +1,420 @@
-// message-handler.js
 
-const fs = require("fs");
-const path = require("path");
-const mongoose = require("mongoose");
+// session-manager.js
 
 const {
-  downloadMediaMessage
+  default: makeWASocket,
+  DisconnectReason,
+  fetchLatestBaileysVersion
 } = require("@whiskeysockets/baileys");
 
-const DEFAULT_PREFIX = process.env.PREFIX || ".";
+const pino = require("pino");
 
-// ==========================================
-// DATABASE: CUSTOMER-SPECIFIC BAN RECORDS
-// ==========================================
+const {
+  useMongoAuthState,
+  deleteMongoAuth,
+  WhatsAppAuth
+} = require("./mongo-auth");
 
-const banSchema = new mongoose.Schema(
-  {
-    userId: {
-      type: String,
-      required: true
-    },
-    groupJid: {
-      type: String,
-      required: true
-    },
-    participantJid: {
-      type: String,
-      required: true
-    }
-  },
-  {
-    timestamps: true
-  }
-);
+const { handleMessage } =
+  require("./message-handler");
 
-banSchema.index(
-  {
-    userId: 1,
-    groupJid: 1,
-    participantJid: 1
-  },
-  {
-    unique: true
-  }
-);
+const { sendWelcome } =
+  require("./welcome");
 
-const Ban =
-  mongoose.models.ScantyXmdBan ||
-  mongoose.model("ScantyXmdBan", banSchema);
+const mongoose = require("mongoose");
 
-// ==========================================
-// OWNER IDENTIFICATION
-// ==========================================
+const sessions = new Map();
+
+const logger = pino({
+  level: process.env.LOG_LEVEL || "silent"
+});
+
+const PAIRING_CODE_DELAY =
+  Number(process.env.PAIRING_CODE_DELAY || 3000);
+
+let cachedVersion = null;
+let cachedVersionPromise = null;
 
 function cleanPhoneNumber(number) {
   return String(number || "").replace(/\D/g, "");
 }
 
-function getOwnerJid(session) {
-  if (session.ownerJid) {
-    return session.ownerJid;
-  }
-
-  const phone = cleanPhoneNumber(
-    session.phoneNumber
-  );
-
-  if (!phone) return null;
-
-  return `${phone}@s.whatsapp.net`;
+function createOwnerJid(phoneNumber) {
+  return `${cleanPhoneNumber(phoneNumber)}@s.whatsapp.net`;
 }
 
-function getSenderJid(msg) {
-  if (msg.key.participant) {
-    return msg.key.participant;
-  }
-
-  return msg.key.remoteJid;
+function createUserId(phoneNumber) {
+  return `wa_${cleanPhoneNumber(phoneNumber)}`;
 }
 
-// ==========================================
-// MESSAGE HELPERS
-// ==========================================
-
-function getMessageText(message) {
-  if (!message) return "";
-
-  return (
-    message.conversation ||
-    message.extendedTextMessage?.text ||
-    message.imageMessage?.caption ||
-    message.videoMessage?.caption ||
-    message.documentMessage?.caption ||
-    message.buttonsResponseMessage?.selectedButtonId ||
-    message.listResponseMessage?.singleSelectReply?.selectedRowId ||
-    message.templateButtonReplyMessage?.selectedId ||
-    ""
-  );
+function getSession(userId) {
+  return sessions.get(userId) || null;
 }
 
-function unwrapMessage(message) {
-  if (!message) return null;
+function getSessionStatus(userId) {
+  const session = getSession(userId);
 
-  if (message.ephemeralMessage) {
-    return unwrapMessage(
-      message.ephemeralMessage.message
-    );
-  }
-
-  if (message.viewOnceMessage) {
-    return unwrapMessage(
-      message.viewOnceMessage.message
-    );
-  }
-
-  if (message.viewOnceMessageV2) {
-    return unwrapMessage(
-      message.viewOnceMessageV2.message
-    );
-  }
-
-  if (message.viewOnceMessageV2Extension) {
-    return unwrapMessage(
-      message.viewOnceMessageV2Extension.message
-    );
-  }
-
-  return message;
-}
-
-function isGroup(jid) {
-  return Boolean(
-    jid && jid.endsWith("@g.us")
-  );
-}
-
-function normalizeJid(jid) {
-  if (!jid) return null;
-
-  if (jid.includes("@")) return jid;
-
-  return `${cleanPhoneNumber(jid)}@s.whatsapp.net`;
-}
-
-function getMentionedUser(msg) {
-  const context =
-    msg.message?.extendedTextMessage?.contextInfo;
-
-  if (context?.mentionedJid?.length) {
-    return context.mentionedJid[0];
-  }
-
-  if (context?.participant) {
-    return context.participant;
-  }
-
-  return null;
-}
-
-async function sendText(sock, jid, text) {
-  return sock.sendMessage(jid, { text });
-}
-
-// ==========================================
-// GROUP ADMIN CHECK
-// ==========================================
-
-async function getGroupAdminStatus(
-  sock,
-  groupJid,
-  senderJid
-) {
-  try {
-    const metadata =
-      await sock.groupMetadata(groupJid);
-
-    const sender =
-      metadata.participants.find(
-        participant =>
-          participant.id === senderJid
-      );
-
-    const botId =
-      sock.user?.id?.split(":")[0] +
-      "@s.whatsapp.net";
-
-    const bot =
-      metadata.participants.find(
-        participant =>
-          participant.id === sock.user?.id ||
-          participant.id === botId
-      );
-
+  if (!session) {
     return {
-      isAdmin:
-        sender?.admin === "admin" ||
-        sender?.admin === "superadmin",
-
-      isBotAdmin:
-        bot?.admin === "admin" ||
-        bot?.admin === "superadmin"
-    };
-  } catch {
-    return {
-      isAdmin: false,
-      isBotAdmin: false
-    };
-  }
-}
-
-// ==========================================
-// PING
-// ==========================================
-
-async function handlePing(sock, jid) {
-  await sendText(
-    sock,
-    jid,
-    "🏓 Pong!\nSCANTY XMD is responding."
-  );
-}
-
-// ==========================================
-// ALIVE
-// ==========================================
-
-function getUptime() {
-  const seconds =
-    Math.floor(process.uptime());
-
-  const days =
-    Math.floor(seconds / 86400);
-
-  const hours =
-    Math.floor((seconds % 86400) / 3600);
-
-  const minutes =
-    Math.floor((seconds % 3600) / 60);
-
-  const secs =
-    seconds % 60;
-
-  return `${days}d ${hours}h ${minutes}m ${secs}s`;
-}
-
-async function handleAlive(sock, jid, session) {
-  await sendText(
-    sock,
-    jid,
-    [
-      "╭━━━〔 SCANTY XMD 〕━━━╮",
-      "┃",
-      "┃ Status: ONLINE 🟢",
-      `┃ Uptime: ${getUptime()}`,
-      "┃",
-      "╰━━━━━━━━━━━━━━━━━━╯"
-    ].join("\n")
-  );
-}
-
-// ==========================================
-// MENU
-// ==========================================
-
-async function handleMenu(sock, jid) {
-  await sendText(
-    sock,
-    jid,
-    [
-      "╭━━━〔 SCANTY XMD 〕━━━╮",
-      "┃",
-      "┃ .save",
-      "┃ .ping",
-      "┃ .alive",
-      "┃ .menu",
-      "┃ .settings",
-      "┃ .vv",
-      "┃ .ban",
-      "┃ .unban",
-      "┃",
-      "╰━━━━━━━━━━━━━━━━━━╯",
-      "",
-      "SCANTY XMD 🌹"
-    ].join("\n")
-  );
-}
-
-// ==========================================
-// SETTINGS
-// ==========================================
-
-async function handleSettings(
-  sock,
-  jid,
-  session,
-  args
-) {
-  const User = mongoose.models.User;
-
-  if (!User) {
-    return sendText(
-      sock,
-      jid,
-      "Settings database is unavailable."
-    );
-  }
-
-  const user =
-    await User.findOne({
-      userId: session.userId
-    });
-
-  if (!user) {
-    return sendText(
-      sock,
-      jid,
-      "Customer settings were not found."
-    );
-  }
-
-  const action =
-    (args[0] || "").toLowerCase();
-
-  if (!action) {
-    return sendText(
-      sock,
-      jid,
-      [
-        "╭━━━〔 SETTINGS 〕━━━╮",
-        "┃",
-        `┃ Bot: ${user.settings?.botName || "SCANTY XMD"}`,
-        `┃ Prefix: ${user.settings?.prefix || DEFAULT_PREFIX}`,
-        "┃",
-        "╰━━━━━━━━━━━━━━━━━━╯",
-        "",
-        ".settings prefix !",
-        ".settings botname NAME"
-      ].join("\n")
-    );
-  }
-
-  if (!user.settings) {
-    user.settings = {
-      prefix: DEFAULT_PREFIX,
-      botName: "SCANTY XMD"
+      userId,
+      status: "offline",
+      connected: false,
+      pairingCode: null
     };
   }
 
-  if (action === "prefix") {
-    const prefix = args[1];
+  return {
+    userId: session.userId,
+    phoneNumber: session.phoneNumber,
+    status: session.status,
+    connected: session.status === "connected",
+    pairingCode: session.pairingCode || null
+  };
+}
 
-    if (!prefix || prefix.length > 3) {
-      return sendText(
-        sock,
-        jid,
-        "Provide a prefix between 1 and 3 characters."
-      );
+async function getBaileysVersion() {
+  if (cachedVersion) return cachedVersion;
+
+  if (!cachedVersionPromise) {
+    cachedVersionPromise =
+      fetchLatestBaileysVersion()
+        .then(result => {
+          cachedVersion = result.version;
+          return cachedVersion;
+        })
+        .catch(error => {
+          cachedVersionPromise = null;
+          throw error;
+        });
+  }
+
+  return cachedVersionPromise;
+}
+
+async function startUserSession(userId, phoneNumber) {
+  phoneNumber = cleanPhoneNumber(phoneNumber);
+
+  if (!phoneNumber) {
+    throw new Error("A valid phone number is required.");
+  }
+
+  if (!userId) {
+    userId = createUserId(phoneNumber);
+  }
+
+  const existing = sessions.get(userId);
+
+  if (existing) {
+    if (existing.phoneNumber !== phoneNumber) {
+      throw new Error("This session belongs to another phone number.");
     }
 
-    user.settings.prefix = prefix;
-
-    user.markModified("settings");
-    await user.save();
-
-    return sendText(
-      sock,
-      jid,
-      `✅ Prefix changed to ${prefix}`
-    );
+    return getSessionStatus(userId);
   }
 
-  if (action === "botname") {
-    const name =
-      args.slice(1).join(" ").trim();
+  const session = {
+    userId,
+    phoneNumber,
+    ownerJid: createOwnerJid(phoneNumber),
+    sock: null,
+    status: "connecting",
+    pairingCode: null,
+    welcomeSent: false,
+    reconnectTimer: null,
+    pairingTimer: null,
+    stopped: false
+  };
 
-    if (!name) {
-      return sendText(
-        sock,
-        jid,
-        "Usage: .settings botname NAME"
-      );
-    }
-
-    user.settings.botName =
-      name.substring(0, 40);
-
-    user.markModified("settings");
-    await user.save();
-
-    return sendText(
-      sock,
-      jid,
-      `✅ Bot name changed to ${user.settings.botName}`
-    );
-  }
-
-  return sendText(
-    sock,
-    jid,
-    "Unknown setting. Use .settings to see options."
-  );
-}
-
-// ==========================================
-// MEDIA SAVE
-// ==========================================
-
-async function handleSave(
-  sock,
-  jid,
-  msg,
-  session
-) {
-  const message =
-    unwrapMessage(msg.message);
-
-  if (!message) {
-    return sendText(
-      sock,
-      jid,
-      "Reply to media with .save."
-    );
-  }
-
-  const mediaType =
-    message.imageMessage ? "image" :
-    message.videoMessage ? "video" :
-    message.audioMessage ? "audio" :
-    message.documentMessage ? "document" :
-    message.stickerMessage ? "sticker" :
-    null;
-
-  if (!mediaType) {
-    return sendText(
-      sock,
-      jid,
-      "Reply to an image, video, audio, document or sticker with .save."
-    );
-  }
+  sessions.set(userId, session);
 
   try {
-    const buffer =
-      await downloadMediaMessage(
-        msg,
-        "buffer",
-        {},
-        {
-          logger: {
-            info() {},
-            error() {},
-            warn() {},
-            debug() {}
-          }
-        }
-      );
-
-    const directory =
-      path.join(
-        process.cwd(),
-        "saved",
-        session.userId
-      );
-
-    fs.mkdirSync(
-      directory,
-      { recursive: true }
-    );
-
-    const extension =
-      mediaType === "image" ? "jpg" :
-      mediaType === "video" ? "mp4" :
-      mediaType === "audio" ? "mp3" :
-      mediaType === "sticker" ? "webp" :
-      path.extname(
-        message.documentMessage?.fileName || ""
-      ).replace(".", "") || "bin";
-
-    const filename =
-      `${Date.now()}.${extension}`;
-
-    fs.writeFileSync(
-      path.join(directory, filename),
-      buffer
-    );
-
-    await sendText(
-      sock,
-      jid,
-      `✅ Media saved successfully.\nFile: ${filename}`
-    );
+    await connectSession(session, true);
+    return getSessionStatus(userId);
   } catch (error) {
-    console.error("Save error:", error);
-
-    await sendText(
-      sock,
-      jid,
-      "❌ Could not save this media."
-    );
+    sessions.delete(userId);
+    throw error;
   }
 }
 
-// ==========================================
-// VIEW ONCE
-// ==========================================
+async function connectSession(session, requestPairingCode) {
+  if (session.stopped) return;
 
-async function handleViewOnce(
-  sock,
-  jid,
-  msg
-) {
-  const original = msg.message;
+  const { state, saveCreds } =
+    await useMongoAuthState(session.userId);
 
-  const isViewOnce = Boolean(
-    original?.viewOnceMessage ||
-    original?.viewOnceMessageV2 ||
-    original?.viewOnceMessageV2Extension
-  );
+  const version =
+    await getBaileysVersion();
 
-  if (!isViewOnce) {
-    return sendText(
-      sock,
-      jid,
-      "Reply to view-once media with .vv."
-    );
-  }
+  if (session.stopped) return;
 
-  const media =
-    unwrapMessage(original);
+  const sock = makeWASocket({
+    version,
+    auth: state,
+    logger,
+    printQRInTerminal: false,
+    browser: ["SCANTY XMD", "Chrome", "1.0.0"],
+    markOnlineOnConnect: false,
+    syncFullHistory: false,
+    generateHighQualityLinkPreview: false
+  });
 
-  const image = media?.imageMessage;
-  const video = media?.videoMessage;
-  const audio = media?.audioMessage;
+  session.sock = sock;
+  session.status = "connecting";
 
-  if (!image && !video && !audio) {
-    return sendText(
-      sock,
-      jid,
-      "Unsupported view-once media type."
-    );
-  }
+  sock.ev.on("creds.update", saveCreds);
 
-  try {
-    const buffer =
-      await downloadMediaMessage(
-        msg,
-        "buffer",
-        {},
-        {
-          logger: {
-            info() {},
-            error() {},
-            warn() {},
-            debug() {}
-          }
-        }
-      );
+  sock.ev.on("connection.update", async update => {
+    const { connection, lastDisconnect } = update;
 
-    if (image) {
-      await sock.sendMessage(
-        jid,
-        {
-          image: buffer,
-          caption: image.caption || ""
-        }
-      );
-    } else if (video) {
-      await sock.sendMessage(
-        jid,
-        {
-          video: buffer,
-          caption: video.caption || ""
-        }
-      );
-    } else {
-      await sock.sendMessage(
-        jid,
-        {
-          audio: buffer,
-          mimetype: audio.mimetype || "audio/mp4"
-        }
-      );
+    if (connection === "connecting") {
+      session.status = "connecting";
     }
-  } catch (error) {
-    console.error("View-once error:", error);
 
-    await sendText(
-      sock,
-      jid,
-      "❌ Could not process this media."
-    );
-  }
-}
+    if (connection === "open") {
+      session.status = "connected";
+      session.pairingCode = null;
 
-// ==========================================
-// BAN
-// ==========================================
-
-async function handleBan(
-  sock,
-  jid,
-  msg,
-  session
-) {
-  if (!isGroup(jid)) {
-    return sendText(
-      sock,
-      jid,
-      ".ban can only be used in groups."
-    );
-  }
-
-  const sender =
-    getSenderJid(msg);
-
-  const admin =
-    await getGroupAdminStatus(
-      sock,
-      jid,
-      sender
-    );
-
-  if (!admin.isAdmin) {
-    return sendText(
-      sock,
-      jid,
-      "Only group admins can use .ban."
-    );
-  }
-
-  if (!admin.isBotAdmin) {
-    return sendText(
-      sock,
-      jid,
-      "Make SCANTY XMD a group admin first."
-    );
-  }
-
-  const target =
-    normalizeJid(
-      getMentionedUser(msg)
-    );
-
-  if (!target) {
-    return sendText(
-      sock,
-      jid,
-      "Reply to a member's message or mention them with .ban."
-    );
-  }
-
-  try {
-    await Ban.updateOne(
-      {
-        userId: session.userId,
-        groupJid: jid,
-        participantJid: target
-      },
-      {
-        $setOnInsert: {
-          userId: session.userId,
-          groupJid: jid,
-          participantJid: target
-        }
-      },
-      {
-        upsert: true
+      if (session.pairingTimer) {
+        clearTimeout(session.pairingTimer);
+        session.pairingTimer = null;
       }
-    );
 
-    await sock.groupParticipantsUpdate(
-      jid,
-      [target],
-      "remove"
-    );
-
-    await sendText(
-      sock,
-      jid,
-      `🚫 @${target.split("@")[0]} has been banned.`
-    );
-  } catch (error) {
-    console.error("Ban error:", error);
-
-    await sendText(
-      sock,
-      jid,
-      "❌ Could not ban that member."
-    );
-  }
-}
-
-// ==========================================
-// UNBAN
-// ==========================================
-
-async function handleUnban(
-  sock,
-  jid,
-  msg,
-  session
-) {
-  if (!isGroup(jid)) {
-    return sendText(
-      sock,
-      jid,
-      ".unban can only be used in groups."
-    );
-  }
-
-  const sender =
-    getSenderJid(msg);
-
-  const admin =
-    await getGroupAdminStatus(
-      sock,
-      jid,
-      sender
-    );
-
-  if (!admin.isAdmin) {
-    return sendText(
-      sock,
-      jid,
-      "Only group admins can use .unban."
-    );
-  }
-
-  const target =
-    normalizeJid(
-      getMentionedUser(msg)
-    );
-
-  if (!target) {
-    return sendText(
-      sock,
-      jid,
-      "Reply to the member's message or mention them with .unban."
-    );
-  }
-
-  const result =
-    await Ban.deleteOne({
-      userId: session.userId,
-      groupJid: jid,
-      participantJid: target
-    });
-
-  if (result.deletedCount) {
-    await sendText(
-      sock,
-      jid,
-      `✅ @${target.split("@")[0]} removed from SCANTY XMD's ban list.`
-    );
-  } else {
-    await sendText(
-      sock,
-      jid,
-      "That member is not on this session's ban list."
-    );
-  }
-}
-
-// ==========================================
-// MAIN MESSAGE HANDLER
-// ==========================================
-
-async function handleMessage(session, msg) {
-  try {
-    if (!session || !session.sock || !msg?.message) {
-      return;
-    }
-
-    if (msg.key.fromMe) return;
-
-    const sock = session.sock;
-    const jid = msg.key.remoteJid;
-
-    if (!jid || jid === "status@broadcast") {
-      return;
-    }
-
-    // Only the linked WhatsApp account can issue commands.
-    const ownerJid = getOwnerJid(session);
-    const senderJid = getSenderJid(msg);
-
-    if (!ownerJid || !senderJid) {
-      console.warn(
-        `Ignoring command: owner identity missing for ${session.userId}`
+      console.log(
+        `SCANTY XMD connected: ${session.userId}`
       );
-      return;
+
+      await saveCreds();
+
+      // Send welcome once per linked account, not on reconnect.
+      try {
+        const authRecord =
+          await WhatsAppAuth.findOne({
+            userId: session.userId
+          }).lean();
+
+        const alreadyWelcomed =
+          authRecord?.welcomeSent === true;
+
+        if (!alreadyWelcomed) {
+          await sendWelcome(
+            sock,
+            session.ownerJid
+          );
+
+          await WhatsAppAuth.updateOne(
+            { userId: session.userId },
+            { $set: { welcomeSent: true } }
+          );
+        }
+      } catch (error) {
+        console.error(
+          "Welcome message error:",
+          error.message
+        );
+      }
     }
 
-    if (
-      normalizeJid(senderJid) !==
-      normalizeJid(ownerJid)
-    ) {
-      return;
+    if (connection === "close") {
+      const statusCode =
+        lastDisconnect?.error?.output?.statusCode;
+
+      const loggedOut =
+        statusCode === DisconnectReason.loggedOut;
+
+      session.status = loggedOut
+        ? "logged_out"
+        : "reconnecting";
+
+      session.sock = null;
+
+      if (session.pairingTimer) {
+        clearTimeout(session.pairingTimer);
+        session.pairingTimer = null;
+      }
+
+      if (loggedOut) {
+        sessions.delete(session.userId);
+
+        await deleteMongoAuth(session.userId);
+
+        console.log(
+          `Session logged out: ${session.userId}`
+        );
+
+        return;
+      }
+
+      if (!session.stopped) {
+        if (session.reconnectTimer) {
+          clearTimeout(session.reconnectTimer);
+        }
+
+        session.reconnectTimer = setTimeout(
+          async () => {
+            try {
+              await connectSession(session, false);
+            } catch (error) {
+              console.error(
+                `Reconnect failed for ${session.userId}:`,
+                error.message
+              );
+            }
+          },
+          5000
+        );
+      }
+    }
+  });
+
+  sock.ev.on("messages.upsert", async event => {
+    if (event.type !== "notify") return;
+
+    for (const msg of event.messages || []) {
+      try {
+        await handleMessage(session, msg);
+      } catch (error) {
+        console.error(
+          "Message processing error:",
+          error.message
+        );
+      }
+    }
+  });
+
+  // Pairing code is only requested for a new, unregistered session.
+  if (
+    requestPairingCode &&
+    !state.creds.registered
+  ) {
+    session.pairingTimer = setTimeout(
+      async () => {
+        try {
+          if (
+            session.stopped ||
+            session.status === "connected" ||
+            state.creds.registered
+          ) {
+            return;
+          }
+
+          const code =
+            await sock.requestPairingCode(
+              session.phoneNumber
+            );
+
+          session.pairingCode = code;
+          session.status = "pairing";
+
+          console.log(
+            `Pairing code generated for ${session.userId}`
+          );
+        } catch (error) {
+          console.error(
+            "Pairing code error:",
+            error.message
+          );
+
+          session.status = "pairing_error";
+        }
+      },
+      PAIRING_CODE_DELAY
+    );
+  }
+}
+
+async function stopUserSession(userId, deleteAuth = false) {
+  const session = sessions.get(userId);
+
+  if (session) {
+    session.stopped = true;
+
+    if (session.reconnectTimer) {
+      clearTimeout(session.reconnectTimer);
     }
 
-    const text =
-      getMessageText(msg.message).trim();
+    if (session.pairingTimer) {
+      clearTimeout(session.pairingTimer);
+    }
 
-    if (!text) return;
+    try {
+      session.sock?.end(undefined);
+    } catch (error) {
+      console.error(
+        "Socket close error:",
+        error.message
+      );
+    }
 
+    sessions.delete(userId);
+  }
+
+  if (deleteAuth) {
+    await deleteMongoAuth(userId);
+  }
+}
+
+async function restoreSessions() {
+  const records =
+    await WhatsAppAuth.find({
+      "creds.registered": true
+    }).lean();
+
+  console.log(
+    `Restoring ${records.length} SCANTY XMD sessions...`
+  );
+
+  for (const record of records) {
+    if (!record.userId) continue;
+
+    // The stored owner number is required to restore command ownership.
     const User = mongoose.models.User;
 
-    let prefix = DEFAULT_PREFIX;
+    const user = User
+      ? await User.findOne({
+          userId: record.userId
+        }).lean()
+      : null;
 
-    if (User) {
-      const user =
-        await User.findOne({
-          userId: session.userId
-        }).lean();
+    const phoneNumber =
+      user?.phoneNumber ||
+      record.phoneNumber;
 
-      prefix =
-        user?.settings?.prefix || DEFAULT_PREFIX;
+    if (!phoneNumber) {
+      console.error(
+        `Cannot restore ${record.userId}: linked phone number is missing.`
+      );
+      continue;
     }
 
-    if (!text.startsWith(prefix)) return;
-
-    const commandLine =
-      text.slice(prefix.length).trim();
-
-    if (!commandLine) return;
-
-    const parts =
-      commandLine.split(/\s+/);
-
-    const command =
-      parts.shift().toLowerCase();
-
-    const args = parts;
-
-    switch (command) {
-      case "ping":
-        return handlePing(sock, jid);
-
-      case "alive":
-        return handleAlive(sock, jid, session);
-
-      case "menu":
-        return handleMenu(sock, jid);
-
-      case "settings":
-        return handleSettings(sock, jid, session, args);
-
-      case "save":
-        return handleSave(sock, jid, msg, session);
-
-      case "vv":
-        return handleViewOnce(sock, jid, msg);
-
-      case "ban":
-        return handleBan(sock, jid, msg, session);
-
-      case "unban":
-        return handleUnban(sock, jid, msg, session);
-
-      default:
-        return;
+    try {
+      await startUserSession(
+        record.userId,
+        phoneNumber
+      );
+    } catch (error) {
+      console.error(
+        `Session restore failed for ${record.userId}:`,
+        error.message
+      );
     }
-  } catch (error) {
-    console.error(
-      "SCANTY XMD message handler error:",
-      error
-    );
   }
+}
+
+function getAllSessions() {
+  return Array.from(sessions.values()).map(session => ({
+    userId: session.userId,
+    phoneNumber: session.phoneNumber,
+    status: session.status,
+    connected: session.status === "connected"
+  }));
 }
 
 module.exports = {
-  handleMessage
+  startUserSession,
+  stopUserSession,
+  getSession,
+  getSessionStatus,
+  getAllSessions,
+  restoreSessions,
+  createUserId
 };
