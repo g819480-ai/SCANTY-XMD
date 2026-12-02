@@ -9,49 +9,95 @@ const router = express.Router();
 let manager = null;
 
 const requests = new Map();
-const TERMINAL_RETENTION = 30 * 60 * 1000;
+
+const TERMINAL_RETENTION =
+  30 * 60 * 1000;
 
 function cleanupRequests() {
-  const now = Date.now();
+  const now =
+    Date.now();
 
-  for (const [id, request] of requests) {
+  for (
+    const [id, request]
+    of requests
+  ) {
     if (
-      ["connected", "failed", "logged_out"].includes(request.status) &&
+      [
+        "connected",
+        "failed",
+        "logged_out"
+      ].includes(
+        request.status
+      ) &&
       request.finishedAt &&
-      now - request.finishedAt > TERMINAL_RETENTION
+      now -
+        request.finishedAt >
+        TERMINAL_RETENTION
     ) {
-      requests.delete(id);
+      requests.delete(
+        id
+      );
     }
   }
 }
 
-function saveRequest(id, data) {
-  const previous = requests.get(id) || {};
+function saveRequest(
+  id,
+  data
+) {
+  const previous =
+    requests.get(
+      id
+    ) || {};
+
   const updated = {
     ...previous,
     ...data
   };
 
   if (
-    ["connected", "failed", "logged_out"].includes(updated.status) &&
+    [
+      "connected",
+      "failed",
+      "logged_out"
+    ].includes(
+      updated.status
+    ) &&
     !updated.finishedAt
   ) {
-    updated.finishedAt = Date.now();
+    updated.finishedAt =
+      Date.now();
   }
 
-  requests.set(id, updated);
+  requests.set(
+    id,
+    updated
+  );
+
   return updated;
 }
 
-function configurePairingServer(sessionManager) {
+function configurePairingServer(
+  sessionManager
+) {
   if (!sessionManager) {
-    throw new Error("Session manager is required.");
+    throw new Error(
+      "Session manager is required."
+    );
   }
 
-  manager = sessionManager;
+  manager =
+    sessionManager;
 
-  router.get("/", (req, res) => {
-    res.type("html").send(`
+  /*
+   * SCANTY XMD PAIRING PAGE
+   *
+   * Existing UI/design preserved.
+   */
+  router.get(
+    "/",
+    (req, res) => {
+      res.type("html").send(`
 <!DOCTYPE html>
 <html lang="en">
 <head>
@@ -339,8 +385,12 @@ input:focus{
 
 <div class="header">
   <div class="logo">SX</div>
+
   <h1>SCANTY XMD</h1>
-  <div class="subtitle">WHATSAPP CONNECTION PORTAL</div>
+
+  <div class="subtitle">
+    WHATSAPP CONNECTION PORTAL
+  </div>
 </div>
 
 <div class="panel">
@@ -408,41 +458,64 @@ SCANTY XMD • SECURE WHATSAPP LINKING
 "use strict";
 
 let mode = "code";
-const activeRequests = new Map();
+
+const activeRequests =
+  new Map();
 
 const codeTab =
-  document.getElementById("codeTab");
+  document.getElementById(
+    "codeTab"
+  );
 
 const qrTab =
-  document.getElementById("qrTab");
+  document.getElementById(
+    "qrTab"
+  );
 
 const phoneSection =
-  document.getElementById("phoneSection");
+  document.getElementById(
+    "phoneSection"
+  );
 
 const phoneInput =
-  document.getElementById("phone");
+  document.getElementById(
+    "phone"
+  );
 
 const generateButton =
-  document.getElementById("generate");
+  document.getElementById(
+    "generate"
+  );
 
 const resultList =
-  document.getElementById("resultList");
+  document.getElementById(
+    "resultList"
+  );
 
-codeTab.addEventListener("click", function () {
-  setMode("code");
-});
+codeTab.addEventListener(
+  "click",
+  function () {
+    setMode("code");
+  }
+);
 
-qrTab.addEventListener("click", function () {
-  setMode("qr");
-});
+qrTab.addEventListener(
+  "click",
+  function () {
+    setMode("qr");
+  }
+);
 
 generateButton.addEventListener(
   "click",
   generateConnection
 );
 
-function setMode(selected) {
-  mode = selected;
+function setMode(
+  selected
+) {
+  mode =
+    selected;
 
   codeTab.classList.toggle(
     "active",
@@ -465,15 +538,21 @@ function setMode(selected) {
       : "GENERATE QR CODE";
 }
 
-function makeRequestCard(requestMode) {
+function makeRequestCard(
+  requestMode
+) {
   const card =
-    document.createElement("div");
+    document.createElement(
+      "div"
+    );
 
   card.className =
     "result";
 
   const title =
-    document.createElement("div");
+    document.createElement(
+      "div"
+    );
 
   title.className =
     "result-title";
@@ -483,15 +562,23 @@ function makeRequestCard(requestMode) {
       ? "YOUR WHATSAPP PAIRING CODE"
       : "SCAN WITH WHATSAPP";
 
-  card.appendChild(title);
+  card.appendChild(
+    title
+  );
 
-  let code = null;
-  let image = null;
+  let code =
+    null;
 
-  if (requestMode === "code") {
+  let image =
+    null;
 
+  if (
+    requestMode === "code"
+  ) {
     const brand =
-      document.createElement("div");
+      document.createElement(
+        "div"
+      );
 
     brand.className =
       "brand-code";
@@ -500,7 +587,9 @@ function makeRequestCard(requestMode) {
       "SCANTY XD";
 
     code =
-      document.createElement("div");
+      document.createElement(
+        "div"
+      );
 
     code.className =
       "code";
@@ -509,7 +598,9 @@ function makeRequestCard(requestMode) {
       "--------";
 
     const copy =
-      document.createElement("button");
+      document.createElement(
+        "button"
+      );
 
     copy.className =
       "copy";
@@ -524,9 +615,12 @@ function makeRequestCard(requestMode) {
       "click",
       async function () {
         const value =
-          code.dataset.realCode || "";
+          code.dataset.realCode ||
+          "";
 
-        if (!value) return;
+        if (!value) {
+          return;
+        }
 
         try {
           await navigator.clipboard.writeText(
@@ -542,14 +636,23 @@ function makeRequestCard(requestMode) {
       }
     );
 
-    card.appendChild(brand);
-    card.appendChild(code);
-    card.appendChild(copy);
+    card.appendChild(
+      brand
+    );
+
+    card.appendChild(
+      code
+    );
+
+    card.appendChild(
+      copy
+    );
 
   } else {
-
     image =
-      document.createElement("img");
+      document.createElement(
+        "img"
+      );
 
     image.className =
       "qr-image hidden";
@@ -557,11 +660,15 @@ function makeRequestCard(requestMode) {
     image.alt =
       "WhatsApp QR code";
 
-    card.appendChild(image);
+    card.appendChild(
+      image
+    );
   }
 
   const status =
-    document.createElement("div");
+    document.createElement(
+      "div"
+    );
 
   status.className =
     "status";
@@ -569,9 +676,13 @@ function makeRequestCard(requestMode) {
   status.textContent =
     "Preparing WhatsApp connection...";
 
-  card.appendChild(status);
+  card.appendChild(
+    status
+  );
 
-  resultList.prepend(card);
+  resultList.prepend(
+    card
+  );
 
   return {
     card,
@@ -588,9 +699,15 @@ async function generateConnection() {
   const phone =
     phoneInput.value.trim();
 
+  /*
+   * FIX:
+   * Correct JavaScript regex.
+   */
   if (
     currentMode === "code" &&
-    !/^\\d{8,15}$/.test(phone)
+    !/^\\d{8,15}$/.test(
+      phone
+    )
   ) {
     alert(
       "Enter your phone number with country code, numbers only."
@@ -618,19 +735,24 @@ async function generateConnection() {
       await fetch(
         "/api/pair",
         {
-          method: "POST",
+          method:
+            "POST",
+
           headers: {
             "Content-Type":
               "application/json"
           },
-          body: JSON.stringify({
-            mode:
-              currentMode,
-            phoneNumber:
-              currentMode === "code"
-                ? phone
-                : ""
-          })
+
+          body:
+            JSON.stringify({
+              mode:
+                currentMode,
+
+              phoneNumber:
+                currentMode === "code"
+                  ? phone
+                  : ""
+            })
         }
       );
 
@@ -653,9 +775,12 @@ async function generateConnection() {
     const request = {
       id:
         data.requestId,
+
       mode:
         currentMode,
+
       view,
+
       timer:
         null
     };
@@ -665,7 +790,9 @@ async function generateConnection() {
       request
     );
 
-    await checkStatus(request);
+    await checkStatus(
+      request
+    );
 
     if (
       activeRequests.has(
@@ -704,7 +831,9 @@ async function generateConnection() {
   }
 }
 
-async function checkStatus(request) {
+async function checkStatus(
+  request
+) {
   if (
     !activeRequests.has(
       request.id
@@ -732,14 +861,21 @@ async function checkStatus(request) {
       );
     }
 
+    /*
+     * Pairing code.
+     */
     if (
       data.code &&
       request.view.code
     ) {
+      /*
+       * FIX:
+       * Correct whitespace regex.
+       */
       const realCode =
         String(data.code)
           .replace(
-            /\\s+/g,
+            /\s+/g,
             ""
           );
 
@@ -750,6 +886,9 @@ async function checkStatus(request) {
         data.code;
     }
 
+    /*
+     * QR code.
+     */
     if (
       data.qr &&
       request.view.image
@@ -762,11 +901,13 @@ async function checkStatus(request) {
       );
     }
 
+    /*
+     * Connected.
+     */
     if (
       data.status ===
       "connected"
     ) {
-
       request.view.status.textContent =
         "WhatsApp connected successfully!";
 
@@ -774,11 +915,13 @@ async function checkStatus(request) {
         request
       );
 
+    /*
+     * Failed / logged out.
+     */
     } else if (
       data.status === "failed" ||
       data.status === "logged_out"
     ) {
-
       request.view.status.textContent =
         data.message ||
         data.error ||
@@ -788,22 +931,28 @@ async function checkStatus(request) {
         request
       );
 
+    /*
+     * QR ready.
+     */
     } else if (
       data.status === "qr"
     ) {
-
       request.view.status.textContent =
         "QR ready. Scan it using WhatsApp.";
 
+    /*
+     * Pairing code ready.
+     */
     } else if (
       data.status === "code"
     ) {
-
       request.view.status.textContent =
         "Pairing code ready. Enter it in WhatsApp.";
 
+    /*
+     * Connecting.
+     */
     } else {
-
       request.view.status.textContent =
         data.message ||
         data.error ||
@@ -811,14 +960,17 @@ async function checkStatus(request) {
     }
 
   } catch (error) {
-
     request.view.status.textContent =
       error.message;
   }
 }
 
-function finishRequest(request) {
-  if (request.timer) {
+function finishRequest(
+  request
+) {
+  if (
+    request.timer
+  ) {
     clearInterval(
       request.timer
     );
@@ -836,17 +988,20 @@ function finishRequest(request) {
 </body>
 </html>
 `);
-  });
+    }
+  );
 
   /*
-  |--------------------------------------------------------------------------
-  | Start pairing
-  |--------------------------------------------------------------------------
-  */
-
+   |--------------------------------------------------------------------------
+   | START PAIRING
+   |--------------------------------------------------------------------------
+   */
   router.post(
     "/api/pair",
-    async (req, res) => {
+    async (
+      req,
+      res
+    ) => {
       try {
         cleanupRequests();
 
@@ -863,26 +1018,37 @@ function finishRequest(request) {
           );
 
         if (
-          !["code", "qr"].includes(
+          ![
+            "code",
+            "qr"
+          ].includes(
             mode
           )
         ) {
-          return res.status(400).json({
-            error:
-              "Invalid connection mode."
-          });
+          return res
+            .status(400)
+            .json({
+              error:
+                "Invalid connection mode."
+            });
         }
 
+        /*
+         * FIX:
+         * Correct phone-number regex.
+         */
         if (
           mode === "code" &&
-          !/^\\d{8,15}$/.test(
+          !/^\d{8,15}$/.test(
             phoneNumber
           )
         ) {
-          return res.status(400).json({
-            error:
-              "Enter a valid phone number with country code."
-          });
+          return res
+            .status(400)
+            .json({
+              error:
+                "Enter a valid phone number with country code."
+            });
         }
 
         const requestId =
@@ -892,37 +1058,55 @@ function finishRequest(request) {
           requestId,
           {
             requestId,
+
             mode,
+
             status:
               "starting",
+
             code:
               null,
+
             qr:
               null,
+
             phoneNumber:
               mode === "code"
                 ? phoneNumber
                 : null,
+
             message:
               "Starting WhatsApp connection...",
+
             createdAt:
               Date.now()
           }
         );
 
+        /*
+         * IMPORTANT:
+         *
+         * session-manager.js now exports
+         * startPairingSession().
+         */
         const result =
-          await manager.startPairingSession({
-            requestId,
-            mode,
-            phoneNumber:
-              mode === "code"
-                ? phoneNumber
-                : null
-          });
+          await manager.startPairingSession(
+            {
+              requestId,
+
+              mode,
+
+              phoneNumber:
+                mode === "code"
+                  ? phoneNumber
+                  : null
+            }
+          );
 
         if (
           result &&
-          typeof result === "object"
+          typeof result ===
+            "object"
         ) {
           saveRequest(
             requestId,
@@ -938,6 +1122,7 @@ function finishRequest(request) {
 
               code:
                 result.pairingCode ||
+                result.code ||
                 null,
 
               qr:
@@ -951,6 +1136,7 @@ function finishRequest(request) {
 
               message:
                 result.error ||
+                result.message ||
                 null
             }
           );
@@ -961,30 +1147,33 @@ function finishRequest(request) {
         });
 
       } catch (error) {
-
         console.error(
-          "Pairing request error:",
+          "SCANTY XMD pairing request error:",
           error?.message ||
           error
         );
 
-        return res.status(400).json({
-          error:
-            "Could not start pairing. Check the number and try again."
-        });
+        return res
+          .status(400)
+          .json({
+            error:
+              "Could not start pairing. Check the number and try again."
+          });
       }
     }
   );
 
   /*
-  |--------------------------------------------------------------------------
-  | Pairing status
-  |--------------------------------------------------------------------------
-  */
-
+   |--------------------------------------------------------------------------
+   | PAIRING STATUS
+   |--------------------------------------------------------------------------
+   */
   router.get(
     "/api/pair/status/:requestId",
-    async (req, res) => {
+    async (
+      req,
+      res
+    ) => {
       try {
         const requestId =
           req.params.requestId;
@@ -995,10 +1184,12 @@ function finishRequest(request) {
           );
 
         if (!localStatus) {
-          return res.status(404).json({
-            error:
-              "Connection request not found. Start again."
-          });
+          return res
+            .status(404)
+            .json({
+              error:
+                "Connection request not found. Start again."
+            });
         }
 
         const managerStatus =
@@ -1008,14 +1199,14 @@ function finishRequest(request) {
 
         const status = {
           ...localStatus,
-          ...(managerStatus || {})
+
+          ...(managerStatus ||
+            {})
         };
 
         /*
-         * Convert internal pairingCode
-         * to dashboard code field.
+         * Pairing code compatibility.
          */
-
         if (
           managerStatus?.pairingCode
         ) {
@@ -1023,32 +1214,54 @@ function finishRequest(request) {
             managerStatus.pairingCode;
         }
 
+        /*
+         * Internal manager uses
+         * messageError.
+         */
         if (
-          managerStatus?.error
+          managerStatus?.messageError
         ) {
           status.message =
-            managerStatus.error;
+            managerStatus.messageError;
+        }
+
+        /*
+         * Internal manager may return
+         * the normal message.
+         */
+        if (
+          managerStatus?.message
+        ) {
+          status.message =
+            managerStatus.message;
         }
 
         /*
          * Convert raw Baileys QR
          * into an image data URI.
          */
-
         if (
           status.qr &&
-          typeof status.qr === "string" &&
-          !status.qr.startsWith("data:")
+          typeof status.qr ===
+            "string" &&
+          !status.qr.startsWith(
+            "data:"
+          )
         ) {
           status.qr =
             await QRCode.toDataURL(
               status.qr,
               {
-                width: 300,
-                margin: 2,
+                width:
+                  300,
+
+                margin:
+                  2,
+
                 color: {
                   dark:
                     "#07121b",
+
                   light:
                     "#ffffff"
                 }
@@ -1066,17 +1279,18 @@ function finishRequest(request) {
         );
 
       } catch (error) {
-
         console.error(
-          "Pairing status error:",
+          "SCANTY XMD pairing status error:",
           error?.message ||
           error
         );
 
-        return res.status(500).json({
-          error:
-            "Unable to retrieve connection status."
-        });
+        return res
+          .status(500)
+          .json({
+            error:
+              "Unable to retrieve connection status."
+          });
       }
     }
   );
