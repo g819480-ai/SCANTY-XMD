@@ -1,4 +1,6 @@
 
+"use strict";
+
 const mongoose = require("mongoose");
 
 const {
@@ -17,22 +19,18 @@ const authSchema = new mongoose.Schema(
       unique: true,
       index: true
     },
-
     phoneNumber: {
       type: String,
       default: null
     },
-
     ownerJid: {
       type: String,
       default: null
     },
-
     creds: {
       type: mongoose.Schema.Types.Mixed,
       required: true
     },
-
     keys: {
       type: [
         {
@@ -43,7 +41,6 @@ const authSchema = new mongoose.Schema(
       ],
       default: []
     },
-
     welcomeSent: {
       type: Boolean,
       default: false
@@ -63,7 +60,8 @@ const logger = P({
   level: process.env.LOG_LEVEL || "silent"
 });
 
-const sessionLocks = new Map();
+// Serializes MongoDB operations for each user within this process.
+const userLocks = new Map();
 
 function encode(value) {
   return JSON.parse(
@@ -78,8 +76,8 @@ function decode(value) {
   );
 }
 
-async function withSessionLock(userId, operation) {
-  const previous = sessionLocks.get(userId) || Promise.resolve();
+async function withUserLock(userId, operation) {
+  const previous = userLocks.get(userId) || Promise.resolve();
 
   let release;
 
@@ -87,7 +85,7 @@ async function withSessionLock(userId, operation) {
     release = resolve;
   });
 
-  sessionLocks.set(userId, current);
+  userLocks.set(userId, current);
 
   await previous.catch(() => {});
 
@@ -96,29 +94,26 @@ async function withSessionLock(userId, operation) {
   } finally {
     release();
 
-    if (sessionLocks.get(userId) === current) {
-      sessionLocks.delete(userId);
+    if (userLocks.get(userId) === current) {
+      userLocks.delete(userId);
     }
   }
 }
 
 async function createOrGetAuth(userId) {
-  return withSessionLock(userId, async () => {
+  return withUserLock(userId, async () => {
     let record = await WhatsAppAuth.findOne({ userId });
 
     if (record) return record;
 
     try {
-      record = await WhatsAppAuth.create({
+      return await WhatsAppAuth.create({
         userId,
         creds: encode(initAuthCreds()),
         keys: [],
         welcomeSent: false
       });
-
-      return record;
     } catch (error) {
-      // A concurrent process may have created this record.
       if (error.code === 11000) {
         const existing = await WhatsAppAuth.findOne({ userId });
 
@@ -130,19 +125,33 @@ async function createOrGetAuth(userId) {
   });
 }
 
+function keyName(type, id) {
+  return `${type}:${id}`;
+}
+
+function splitKeyName(value) {
+  const separator = value.indexOf(":");
+
+  return {
+    type: value.slice(0, separator),
+    id: value.slice(separator + 1)
+  };
+}
+
 async function useMongoAuthState(userId) {
-  if (!userId) {
-    throw new Error("A userId is required for MongoDB auth.");
+  if (!userId || typeof userId !== "string") {
+    throw new Error("A valid userId is required for MongoDB auth.");
   }
 
   const record = await createOrGetAuth(userId);
 
   const creds = decode(record.creds);
   const keyMap = new Map();
+  const dirtyKeys = new Map();
 
   for (const item of record.keys || []) {
     keyMap.set(
-      `${item.type}:${item.id}`,
+      keyName(item.type, item.id),
       decode(item.value)
     );
   }
@@ -151,38 +160,72 @@ async function useMongoAuthState(userId) {
 
   async function persist() {
     const operation = async () => {
+      // Read the latest database keys before applying local changes.
+      // This avoids replacing unrelated keys with an old snapshot.
+      const latest = await WhatsAppAuth.findOne(
+        { userId },
+        { keys: 1 }
+      ).lean();
+
+      if (!latest) {
+        throw new Error(`MongoDB auth record not found for ${userId}`);
+      }
+
+      const mergedKeys = new Map();
+
+      for (const item of latest.keys || []) {
+        mergedKeys.set(
+          keyName(item.type, item.id),
+          item.value
+        );
+      }
+
+      for (const [compoundKey, value] of dirtyKeys.entries()) {
+        if (value === null) {
+          mergedKeys.delete(compoundKey);
+        } else {
+          mergedKeys.set(compoundKey, encode(value));
+        }
+      }
+
       const keys = [];
 
-      for (const [compoundKey, value] of keyMap.entries()) {
-        const separator = compoundKey.indexOf(":");
-
-        const type = compoundKey.slice(0, separator);
-        const id = compoundKey.slice(separator + 1);
+      for (const [compoundKey, value] of mergedKeys.entries()) {
+        const { type, id } = splitKeyName(compoundKey);
 
         keys.push({
           type,
           id,
-          value: encode(value)
+          value
         });
       }
 
-      await WhatsAppAuth.updateOne(
+      const result = await WhatsAppAuth.updateOne(
         { userId },
         {
           $set: {
             creds: encode(creds),
             keys
           }
-        },
-        { upsert: false }
+        }
       );
+
+      if (!result.matchedCount) {
+        throw new Error(`Failed to update MongoDB auth for ${userId}`);
+      }
+
+      // Only clear changes after a successful database write.
+      dirtyKeys.clear();
     };
 
     saveQueue = saveQueue
       .catch(error => {
-        console.error("Previous MongoDB save failed:", error.message);
+        console.error(
+          "Previous MongoDB auth save failed:",
+          error.message
+        );
       })
-      .then(() => withSessionLock(userId, operation));
+      .then(() => withUserLock(userId, operation));
 
     return saveQueue;
   }
@@ -192,10 +235,10 @@ async function useMongoAuthState(userId) {
       const result = {};
 
       for (const id of ids) {
-        const key = `${type}:${id}`;
+        const compoundKey = keyName(type, id);
 
-        if (keyMap.has(key)) {
-          result[id] = keyMap.get(key);
+        if (keyMap.has(compoundKey)) {
+          result[id] = keyMap.get(compoundKey);
         }
       }
 
@@ -206,12 +249,14 @@ async function useMongoAuthState(userId) {
       for (const type of Object.keys(data)) {
         for (const id of Object.keys(data[type])) {
           const value = data[type][id];
-          const key = `${type}:${id}`;
+          const compoundKey = keyName(type, id);
 
           if (value === null || value === undefined) {
-            keyMap.delete(key);
+            keyMap.delete(compoundKey);
+            dirtyKeys.set(compoundKey, null);
           } else {
-            keyMap.set(key, value);
+            keyMap.set(compoundKey, value);
+            dirtyKeys.set(compoundKey, value);
           }
         }
       }
@@ -225,7 +270,6 @@ async function useMongoAuthState(userId) {
       creds,
       keys: makeCacheableSignalKeyStore(keyStore, logger)
     },
-
     saveCreds: persist
   };
 }
@@ -235,7 +279,7 @@ async function deleteMongoAuth(userId) {
     throw new Error("A userId is required.");
   }
 
-  return withSessionLock(userId, async () => {
+  return withUserLock(userId, async () => {
     return WhatsAppAuth.deleteOne({ userId });
   });
 }
